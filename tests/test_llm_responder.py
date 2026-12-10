@@ -24,7 +24,7 @@ class FakeClient:
         return self.reply if isinstance(self.reply, str) else json.dumps(self.reply)
 
 
-GOOD = {"message": "Ooh, right there!", "emotion": "happy", "action": "love"}
+GOOD = {"message": "Yay, hello there!", "emotion": "happy", "action": "love"}
 
 
 class LLMResponderTests(unittest.TestCase):
@@ -42,6 +42,10 @@ class LLMResponderTests(unittest.TestCase):
 
     def test_too_long_message_returns_none(self):
         bad = {**GOOD, "message": "word " * 20}
+        self.assertIsNone(LLMResponder(FakeClient(bad)).get_reaction("head"))
+
+    def test_suggestive_wording_returns_none(self):
+        bad = {**GOOD, "message": "Mmm, that tickles!"}
         self.assertIsNone(LLMResponder(FakeClient(bad)).get_reaction("head"))
 
     def test_not_json_returns_none(self):

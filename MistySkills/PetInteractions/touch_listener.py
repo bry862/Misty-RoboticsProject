@@ -1,5 +1,6 @@
 import argparse
 import json
+import time
 import websocket
 
 from pet_controller import PetController
@@ -8,23 +9,18 @@ from pet_controller import PetController
 class TouchListener:
     def __init__(self, controller):
         self.controller = controller
-        self.active_sensors = set()
+        #Unique per run: Misty rejects a name that is still registered
+        #from an earlier connection
+        self.event_name = f"PetTouch{int(time.time())}"
 
     
     def handle_sensor(self, sensor, is_contacted):
         sensor = sensor.lower()
 
-        #Remember when a sensor is released
+        #React on every contact. Releases aren't tracked: a missed one would
+        #mute that sensor, and the personality's cooldown stops repeats
         if not is_contacted:
-            self.active_sensors.discard(sensor)
             return
-
-        #Ignore repeated contact events from the same sensor
-        if sensor in self.active_sensors:
-            return
-
-        #Mark this sensor as touched
-        self.active_sensors.add(sensor)
 
         if "chin" in sensor:
             self.controller.handle_touch("chin")
@@ -36,10 +32,13 @@ class TouchListener:
     def on_message(self, ws, message):
         data = json.loads(message)
 
-        if data.get("eventName") != "TouchSensor":
+        if data.get("eventName") != self.event_name:
             return
 
         event = data.get("message", {})
+        #Status messages are plain text, not touch events
+        if not isinstance(event, dict):
+            return
         sensor = event.get("sensorPosition", "")
         contacted = event.get("isContacted", False)
 
@@ -49,8 +48,8 @@ class TouchListener:
         subscription = {
             "Operation": "subscribe",
             "Type": "TouchSensor",
-            "EventName": "TouchSensor",
-            "DebounceMs": 200
+            "EventName": self.event_name,
+            "DebounceMs": 50
         }
 
         ws.send(json.dumps(subscription))
@@ -61,8 +60,10 @@ class TouchListener:
 
         socket = websocket.WebSocketApp(
             url,
-            on_open=self.on_open,
-            on_message=self.on_message,
+            #Lambdas so ws is passed in: websocket-client 0.57 leaves it out
+            #when the callback is a bound method
+            on_open=lambda ws: self.on_open(ws),
+            on_message=lambda ws, message: self.on_message(ws, message),
             on_error=lambda ws, error: print("WebSocket error:", error),
             on_close=lambda ws, code, reason: print("Disconnected:", reason)
         )
@@ -78,6 +79,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Test touch events without Misty"
     )
+    parser.add_argument(
+        "--llm",
+        action="store_true",
+        help="Use a local Ollama model for reactions"
+    )
     args = parser.parse_args()
 
     if not args.simulate and not args.ip:
@@ -85,7 +91,7 @@ if __name__ == "__main__":
 
     #Connect to Misty when not in simulation mode
     if args.simulate:
-        controller = PetController()
+        controller = PetController(use_llm=args.llm)
     else:
         from pathlib import Path
         import sys
@@ -96,7 +102,7 @@ if __name__ == "__main__":
         from misty_client import MistyClient
 
         misty = MistyClient(args.ip)
-        controller = PetController(misty)
+        controller = PetController(misty, use_llm=args.llm)
 
     listener = TouchListener(controller)
 

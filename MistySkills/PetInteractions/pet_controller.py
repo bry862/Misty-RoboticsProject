@@ -9,6 +9,8 @@ class PetController:
         #use_llm needs a local Ollama server; if it is unreachable,
         #the personality silently falls back to its preset reactions
         responder = LLMResponder() if use_llm else None
+        if responder is not None:
+            responder.warm_up()
         self.personality = PetPersonality(responder=responder)
 
     def handle_touch(self, location):
@@ -19,6 +21,7 @@ class PetController:
             return
 
         print(f"Touch detected: {location}")
+        print(f"Source: {reaction['source']}")
         print(f"Emotion: {reaction['emotion']}")
         print(f"Misty says: {reaction['message']}")
 

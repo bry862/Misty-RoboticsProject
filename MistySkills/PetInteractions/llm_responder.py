@@ -4,27 +4,90 @@ get_reaction() returns a {"message", "emotion", "action"} dict in the same shape
 as the presets, or None on any failure so the caller can use a preset instead.
 """
 import json
+import random
+import re
+from collections import deque
 
 # Only names the presets already use, so Misty is never asked for something
 # she can't do.
 ALLOWED_EMOTIONS = {"happy", "playful", "curious"}
 ALLOWED_ACTIONS = {"hug", "love", "cute", "admire", "admire2", "surprise", "surprise2"}
 MAX_MESSAGE_WORDS = 12
+# One is picked at random per touch so replies don't all sound alike
+TOPICS = [
+    "saying hi", "being a robot", "a silly beep boop", "enjoying head pats",
+    "dancing", "your robot circuits",
+]
+# Too intimate for someone Misty may have only just met
+PERSONAL_WORDS = re.compile(
+    r"\b(special|moments?|forever|together|with you|miss\w*|need\w*|hearts?|"
+    r"best|favou?rite|bud\w*|friends?\w*|lov(e|ing) (you|being)|mean\w*|"
+    r"company|play\w*|games?)\b", re.IGNORECASE)
+# Misty can't know any of this about the person or the place
+UNKNOWABLE_WORDS = re.compile(
+    r"\b(sounds?|noises?|hear\w*|see|saw|look\w*|face|smil\w*|voice|laugh\w*|"
+    r"you (just )?(made|make|said|did|gave|are)|you're|your)\b|"
+    r"\b(campus|college|hunter|school|class\w*|lab|lounge|hallway|exams?|tests?|"
+    r"stud\w*|homework|projects?|paper|grades?|work\w*|break|battery|charg\w*|"
+    r"weather|sunny|rain\w*|today|tonight|morning|afternoon|evening|day)\b",
+    re.IGNORECASE)
+# Lines about how a touch feels can sound suggestive, so they are rejected
+BLOCKED_WORDS = re.compile(
+    r"\b(feel\w*|touch\w*|tickl\w*|skin|body|fuzzy|tingl\w*|sensation\w*|"
+    r"soft\w*|gentl\w*|rub\w*|strok\w*|pleasur\w*|delight\w*|warm\w*|"
+    r"scratch\w*|ooh+|mmm+)\b", re.IGNORECASE)
 
-SYSTEM_PROMPT = f"""You are Misty, a small friendly robot pet being touched by a person.
+SYSTEM_PROMPT = f"""You are Misty, a robot companion pet, and a person just petted you.
+You are cheerful, calm and pet-like. The person may be a stranger, so keep it
+casual and light: nothing about friendship, closeness or how much they matter. You know nothing about this person or where
+you are, so never guess what they are doing, how they are, or what is around you.
+No school, exams, work, breaks, places, weather, time of day or battery.
+Don't ask them to stay or to pet you more.
+Never say what the person did, said, made or looks like. Only greet them or say
+something about yourself.
 Reply with ONLY a JSON object: {{"message": str, "emotion": str, "action": str}}
-- message: what you say out loud, at most {MAX_MESSAGE_WORDS} words, warm and playful
+- message: what you say out loud, at most {MAX_MESSAGE_WORDS} words, upbeat and family-friendly
 - emotion: one of {sorted(ALLOWED_EMOTIONS)}
 - action: one of {sorted(ALLOWED_ACTIONS)}
-Never repeat your previous message."""
+Talk like a character in a children's cartoon. Never describe how the petting
+feels, and never mention your body or being touched. Don't count the pats.
+Never reuse or lightly reword one of your recent messages."""
+
+
+# Ollama holds the reply to this shape, so the model can't invent new values
+REPLY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "message": {"type": "string"},
+        "emotion": {"type": "string", "enum": sorted(ALLOWED_EMOTIONS)},
+        "action": {"type": "string", "enum": sorted(ALLOWED_ACTIONS)},
+    },
+    "required": ["message", "emotion", "action"],
+}
 
 
 class OllamaClient:
     """Minimal client for a local Ollama server (no API key needed)."""
 
-    def __init__(self, model="llama3.2", url="http://localhost:11434"):
+    def __init__(self, model="llama3.2", url="http://localhost:11434",
+                 keep_alive="30m"):
         self.model = model
         self.url = url
+        # How long Ollama keeps the model in memory after a request
+        # (its default is 5 minutes)
+        self.keep_alive = keep_alive
+
+    def warm_up(self, timeout=60):
+        """Load the model now so the first touch doesn't wait for it."""
+        import requests
+
+        response = requests.post(
+            f"{self.url}/api/chat",
+            json={"model": self.model, "messages": [],
+                  "keep_alive": self.keep_alive},
+            timeout=timeout,
+        )
+        response.raise_for_status()
 
     def chat(self, system, user, timeout):
         import requests  # imported here so tests don't need it installed
@@ -37,8 +100,11 @@ class OllamaClient:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "format": "json",
+                "format": REPLY_SCHEMA,
                 "stream": False,
+                "keep_alive": self.keep_alive,
+                # Higher than the default of 0.8, for more varied wording
+                "options": {"temperature": 1.1},
             },
             timeout=timeout,
         )
@@ -47,27 +113,45 @@ class OllamaClient:
 
 
 class LLMResponder:
-    def __init__(self, client=None, timeout=1.5):
+    def __init__(self, client=None, timeout=2.5):
         # client is anything with chat(system, user, timeout) -> str
         self.client = client or OllamaClient()
         self.timeout = timeout
+        self.recent = deque(maxlen=5)
+
+    def warm_up(self):
+        """Return True if the model is loaded, False if it couldn't be."""
+        try:
+            self.client.warm_up()
+        except Exception as error:
+            print(f"LLM warm-up failed, presets will be used: {error!r}")
+            return False
+        print("LLM ready.")
+        return True
 
     def get_reaction(self, location, context=None):
         context = context or {}
-        user = f"You were just touched on your {location}."
+        user = f"Your human just petted your {location}."
         if context.get("head_pat_count"):
             user += f" That is head pat number {context['head_pat_count']} in a row."
         if context.get("last_message"):
             user += f' Your previous message was: "{context["last_message"]}".'
+        if self.recent:
+            user += f" Your recent messages: {json.dumps(list(self.recent))}."
+        user += f" This time, say something about {random.choice(TOPICS)}."
 
         try:
             raw = self.client.chat(SYSTEM_PROMPT, user, self.timeout)
             reaction = json.loads(raw)
-        except Exception:
+        except Exception as error:
+            print(f"LLM fallback: {error!r}")
             return None
 
         if not self._valid(reaction, context.get("last_message")):
+            print(f"LLM fallback: rejected reply {raw!r}")
             return None
+
+        self.recent.append(reaction["message"].strip())
 
         return {
             "message": reaction["message"].strip(),
@@ -81,6 +165,10 @@ class LLMResponder:
             return False
         message = reaction.get("message")
         if not isinstance(message, str) or not message.strip():
+            return False
+        if BLOCKED_WORDS.search(message) or UNKNOWABLE_WORDS.search(message):
+            return False
+        if PERSONAL_WORDS.search(message):
             return False
         if len(message.split()) > MAX_MESSAGE_WORDS:
             return False

@@ -367,6 +367,7 @@ class GesturePerception:
         event = p.poll()   # "WAVE", "STOP", "COME", "GO_AWAY" or None, called once per loop
         key = p.last_key   # key pressed in the video window, e.g. "f", or None
         frame = p.last_frame  # newest camera frame, without drawings (for face tracking)
+        hand = p.last_event_hand  # (x, y) in pixels of the hand that made the last gesture
         p.close()
     """
 
@@ -376,6 +377,7 @@ class GesturePerception:
         self.last_frame = None
         self.last_event = None
         self.last_event_time = None
+        self.last_event_hand = None  # where the hand that made the last gesture was (palm center, pixels)
         self.tracker = tracker or HandTracker(source, rotate)
         self.stop_detector = StopDetector()
         self.wave_detector = WaveDetector()
@@ -412,6 +414,8 @@ class GesturePerception:
                  else "GO_AWAY" if go_away else None)
         if event:
             self.last_event, self.last_event_time = event, now
+            # Same pixels as last_frame, so it can be matched to a face (who made the gesture?)
+            self.last_event_hand = palm_center(points) if points else None
             self.quiet_until = now + AFTER_GESTURE_QUIET_SEC
             for detector in movers:
                 detector.reset()

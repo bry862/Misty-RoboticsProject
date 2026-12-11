@@ -97,6 +97,7 @@ class FaceRecognizer:
             if best_match != self.last_recognized:
                 print(f"Recognized: {best_match} (Score: {highest_score:.2f}) | Distance: {distance_cm:.1f} cm")
                 self.last_recognized = best_match
+            return best_match
         elif (highest_score < ENROLL_BELOW
           and face.det_score >= MIN_ENROLL_DET_SCORE
           and (face.bbox[2] - face.bbox[0]) >= MIN_ENROLL_FACE_PX):
@@ -104,8 +105,10 @@ class FaceRecognizer:
             self.known_faces[new_id] = face.embedding
             self.save_database()
             print(f"New face stored as {new_id} | Distance: {distance_cm:.1f} cm")
+            return new_id
         else:
             print(f"Low-quality detection (det_score {face.det_score:.2f}), not enrolling.")
+            return None
 
     def find_closest(self, frame):
         """
@@ -119,7 +122,7 @@ class FaceRecognizer:
 
         frame_w = frame.shape[1]
         for face in faces:
-            self.identify_or_enroll(face, estimate_distance_cm(face.bbox, frame_w))
+            face.person_id = self.identify_or_enroll(face, estimate_distance_cm(face.bbox, frame_w))
 
         target = max(faces, key=lambda f: f.bbox[2] - f.bbox[0])
         return faces, target, estimate_distance_cm(target.bbox, frame_w)

@@ -4,8 +4,9 @@ Misty reacts to hand gestures and to being petted.
 Hand gestures (seen by the camera):
     STOP    -> Misty stops driving and freezes her head (also cuts a COME short, but not a GO_AWAY)
     WAVE    -> Misty greets (green LED, raises an arm, says hi)
-    COME    -> Misty drives toward your face, turning to keep it ahead of her, and stops
-               50 cm away (or, if she can't see a face, drives forward for 5 seconds,
+    COME    -> Misty drives toward the face of the person who called (the face closest to
+               the beckoning hand), turning to keep it ahead of her, and stops 50 cm away
+               (or, if she can't see a face, drives forward until something is 50 cm ahead,
                slowly lifting her head to look up at you)
     GO_AWAY -> Misty backs up for 1 second, says goodbye and turns around (180 degrees)
 
@@ -40,7 +41,10 @@ sys.path.insert(0, str(SKILLS_DIR / "GesturePreception"))
 sys.path.insert(0, str(SKILLS_DIR / "PetInteractions"))
 sys.path.insert(0, str(SKILLS_DIR / "Greeting"))
 from gesture_tracking.perception import GesturePerception
+from navigator import Navigator
+from people_memory import PeopleMemory
 from pet_personality import PetPersonality
+from safety_guard import SafetyGuard
 from touch_listener import TouchListener
 
 # --- Reaction settings ---> we can change these ones
@@ -72,7 +76,22 @@ FOLLOW_MAX_SEC = 10     # she gives up following after this long
 FOLLOW_DRIVE_MS = 1500  # each drive command lasts this long, so she stops by herself if updates stop coming
 FOLLOW_TURN_GAIN = 1.0  # turning speed (% of max) per degree the face is off to the side
 FOLLOW_MAX_TURN = 30    # fastest she turns toward the face (% of max)
+
+# --- Turning the body to face a person (head turns first, body follows) ---
+BODY_TURN_START_DEG = 15    # turn the body if the person is more than this far to one side...
+BODY_TURN_HOLD_SEC = 0.6    # ...for this long (so she doesn't spin toward everyone walking past)
+BODY_FACE_MAX_CM = 200      # only for people within this distance
+BODY_TURN_SPEED = 30        # angular velocity while turning to face someone (% of max)
+BODY_TURN_DEG_PER_SEC = 45  # how fast she turns, to time the head moving back to center
+BODY_TURN_SIGN = 1          # if she turns AWAY from the person, change this to -1
+BODY_SETTLE_SEC = 0.8       # after a turn, wait this long before looking again (video catches up)
+BODY_STOP_SEC = 15.0        # after STOP, no body turns for this long
+ARRIVE_MATCH_CM = 30    # the distance sensor and the face-size estimate must agree this closely
 REQUEST_TIMEOUT_SEC = 3
+
+# --- Who made the gesture (matching the hand to a face) ---
+CALLER_MAX_FACE_WIDTHS = 4.0  # the hand must be within this many face widths of a face to be that person's
+KEEP_TRACK_FACE_WIDTHS = 3.0  # following someone unrecognized: the face may move this far between checks
 
 
 # --- Pet reaction settings ---
@@ -83,6 +102,10 @@ PET_LED_COLORS = {          # LED color per emotion, (red, green, blue)
     "excited": (160, 32, 240),
 }
 EXCITED_DANCE_SEC = 2.0     # how long "walk-happy" plays before Misty resets to neutral
+PET_HOLD_SEC = 4.0          # navigation waits this long after a pet reaction starts
+
+# How long each gesture reaction takes, so navigation waits for it to finish
+REACTION_SEC = {"STOP": STOP_FREEZE_SEC, "WAVE": 3.0, "COME": COME_TIME_MS / 1000, "GO_AWAY": GO_AWAY_TIME_MS / 1000}
 
 
 def request_with_timeout(verb, url, **kwargs):
@@ -104,11 +127,11 @@ def check(response):
         print(f"  Misty returned an error: {response.status_code} {response.text[:100]}")
 
 
-def greet(misty):
+def greet(misty, text="Hi! I'm Misty! How are you doing today?"):
     """WAVE: green LED, raise the right arm and say hi; the arm lowers after 2 s."""
     check(misty.change_led(red=0, green=255, blue=0))
     check(misty.move_arms(rightArmPosition=ARM_UP, rightArmVelocity=80))
-    check(misty.speak(text="Hi! I'm Misty! How are you doing today?"))
+    check(misty.speak(text=text))
     threading.Timer(2.0, lambda: misty.move_arms(rightArmPosition=ARM_DOWN, rightArmVelocity=50)).start()
 
 
@@ -128,35 +151,36 @@ def cancel_turn():
         turn_timer = None
 
 
-def come_forward(misty):
-    """COME when Misty can't see a face: drive forward for a fixed time, slowly lifting her head."""
+def come_forward(misty, guard):
+    """COME when Misty can't see a face: drive forward, slowly lifting her head, and stop
+    SAFE_DISTANCE_CM from whatever is in front (her distance sensors), or after COME_TIME_MS."""
     check(misty.change_led(red=0, green=0, blue=255))
     move_head(misty, HEAD_UP, COME_TIME_MS / 1000)
-    check(misty.drive_time(linearVelocity=COME_SPEED, angularVelocity=0, timeMs=COME_TIME_MS))
+    guard.drive(COME_SPEED, 0, COME_TIME_MS, arrive_cm=SAFE_DISTANCE_CM)
 
 
-def go_away(misty):
+def go_away(misty, guard):
     """Back up for a second, then say goodbye, then turn around. Each step waits for the one before."""
     global turn_timer
     check(misty.change_led(red=255, green=80, blue=0))
-    check(misty.drive_time(linearVelocity=-GO_AWAY_SPEED, angularVelocity=0, timeMs=GO_AWAY_BACKUP_MS))
-    turn_timer = threading.Timer(GO_AWAY_BACKUP_MS / 1000, lambda: say_bye(misty))
+    guard.drive(-GO_AWAY_SPEED, 0, GO_AWAY_BACKUP_MS)
+    turn_timer = threading.Timer(GO_AWAY_BACKUP_MS / 1000, lambda: say_bye(misty, guard))
     turn_timer.start()
 
 
-def say_bye(misty):
+def say_bye(misty, guard):
     global turn_timer
     try:
         check(misty.speak(text="Bye! Have a wonderful day!"))
     except requests.RequestException as error:
         print(f"  Misty didn't respond: {error}")
-    turn_timer = threading.Timer(GOODBYE_SEC, lambda: turn_around(misty))
+    turn_timer = threading.Timer(GOODBYE_SEC, lambda: turn_around(guard))
     turn_timer.start()
 
 
-def turn_around(misty):
+def turn_around(guard):
     try:
-        check(misty.drive_time(linearVelocity=0, angularVelocity=TURN_SPEED, timeMs=TURN_TIME_MS, degree=TURN_DEGREES))
+        guard.drive(0, TURN_SPEED, TURN_TIME_MS, degree=TURN_DEGREES)
     except requests.RequestException as error:
         print(f"  Misty didn't respond: {error}")
 
@@ -171,6 +195,61 @@ def load_face_tracking():
     return face_tracking
 
 
+def face_center(face):
+    x1, y1, x2, y2 = face.bbox[:4]
+    return ((x1 + x2) / 2, (y1 + y2) / 2)
+
+
+def face_size(face):
+    return max(1.0, face.bbox[2] - face.bbox[0])
+
+
+def gesturer_face(faces, hand):
+    """The face of the person who made the gesture: the face closest to the hand, or None.
+
+    hand: (x, y) of the palm in the same picture as the faces.
+    Distance is counted in face widths, so it works for people near and far: a hand raised
+    next to someone's head is about 1-3 face widths away from their face.
+    """
+    if hand is None:
+        return None
+    best, best_dist = None, CALLER_MAX_FACE_WIDTHS
+    for face in faces:
+        cx, cy = face_center(face)
+        dist = ((cx - hand[0]) ** 2 + (cy - hand[1]) ** 2) ** 0.5 / face_size(face)
+        if dist <= best_dist:
+            best, best_dist = face, dist
+    return best
+
+
+class SamePerson:
+    """A choose function for FaceFollower: keep following one person, not just whoever is closest.
+
+    Finds them by their ID if they're recognized; otherwise (or if the ID is missing in this
+    frame) by position: the face nearest to where they were last time.
+    """
+
+    def __init__(self, face):
+        self.person_id = getattr(face, "person_id", None)
+        self.center, self.size = face_center(face), face_size(face)
+
+    def __call__(self, faces):
+        found = None
+        if self.person_id is not None:
+            found = next((f for f in faces if getattr(f, "person_id", None) == self.person_id), None)
+        if found is None:
+            def moved(f):
+                cx, cy = face_center(f)
+                return ((cx - self.center[0]) ** 2 + (cy - self.center[1]) ** 2) ** 0.5 / self.size
+            # (never someone else she recognizes as a different person)
+            near = [f for f in faces if moved(f) <= KEEP_TRACK_FACE_WIDTHS
+                    and getattr(f, "person_id", None) in (None, self.person_id)]
+            found = min(near, key=moved, default=None)
+        if found is not None:
+            self.center, self.size = face_center(found), face_size(found)
+        return found
+
+
 class FaceFollower:
     """Turns Misty's head toward the closest face (Greeting/face_tracking.py), and
     during COME drives her toward that face, stopping SAFE_DISTANCE_CM away.
@@ -179,8 +258,11 @@ class FaceFollower:
     video and take pictures at the same time
     """
 
-    def __init__(self, misty, perception, face_tracking):
+    def __init__(self, misty, guard, memory, perception, face_tracking):
         self.misty = misty
+        self.guard = guard             # all driving goes through the safety guard
+        self.memory = memory           # who Misty has talked with this run
+        self.current_person = None     # ID of the face she's looking at (None if not recognized yet)
         self.perception = perception
         self.face_tracking = face_tracking
         self.recognizer = face_tracking.FaceRecognizer()
@@ -189,7 +271,13 @@ class FaceFollower:
         self.paused_until = 0.0
         self.following_until = 0.0     # during COME: drive toward the face until then
         self.follow_finished = False   # set when following ends by itself (reached the person, lost them, too long)
+        self.last_follow_reason = ""   # why the last following ended ("reached you ...", "lost sight ...")
+        self.choose = None             # while following: picks which face to follow (default: the closest)
         self.last_face_time = 0.0      # when a face was last seen, at any distance
+        self.faces, self.faces_time = [], 0.0  # every face in the latest checked frame, and when
+        self.face_body = True          # may she turn her body to face people? (off while the navigator searches)
+        self.body_hold_until = 0.0     # no body turns before this (after STOP)
+        self.off_side_since = None     # when the person first was well off to one side
         self.running = True
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
@@ -202,6 +290,7 @@ class FaceFollower:
         with self.lock:
             self.paused_until = time.monotonic() + seconds
             self.following_until = 0.0
+            self.choose = None
             if pitch is not None:
                 self.head.reset(yaw=yaw, pitch=pitch)
 
@@ -209,15 +298,87 @@ class FaceFollower:
         """True if a face was seen in the last FACE_SEEN_SEC seconds."""
         return time.monotonic() - self.last_face_time < FACE_SEEN_SEC
 
+    def recent_faces(self, max_age_sec=FACE_SEEN_SEC):
+        """Every face from the latest checked frame, if it's recent enough (else [])."""
+        with self.lock:
+            return list(self.faces) if time.monotonic() - self.faces_time < max_age_sec else []
+
+    def gesturer(self):
+        """The face of whoever made the last gesture (matched by where their hand was), or None."""
+        return gesturer_face(self.recent_faces(), self.perception.last_event_hand)
+
+    def gesturer_id(self):
+        """ID of whoever made the last gesture; if that can't be told, the face she's looking at."""
+        face = self.gesturer()
+        return getattr(face, "person_id", None) if face else self.current_person
+
+    def follow_gesturer(self):
+        """COME: follow the person who called, not just the closest face."""
+        caller = self.gesturer()
+        if caller is None:
+            print("COME: couldn't tell whose hand it was, following the closest face")
+            self.start_following()
+            return
+        person = getattr(caller, "person_id", None)
+        print(f"COME: {person or 'someone'} called, going to them")
+        self.start_following(choose=SamePerson(caller))
+        with self.lock:
+            self.current_person = person  # so the navigator knows who she's approaching right away
+
     def following(self):
         return time.monotonic() < self.following_until
 
-    def start_following(self):
+    def hold_body(self, seconds):
+        """Don't turn the body toward anyone for a while (e.g. after STOP)."""
+        with self.lock:
+            self.body_hold_until = time.monotonic() + seconds
+            self.off_side_since = None
+
+    def face_with_body(self, target, distance_cm, frame_w, now):
+        """If the person has been well off to one side for a moment, turn the body to face
+        them while the head turns back to center, so her eyes stay on them the whole time.
+        Returns True if a turn started. Call with self.lock held."""
+        person = getattr(target, "person_id", None)
+        if (not self.face_body or now < self.body_hold_until or self.guard.driving()
+                or not 0 < distance_cm <= BODY_FACE_MAX_CM
+                or self.memory.last_interaction(person) == "sent away"):
+            self.off_side_since = None
+            return False
+        error_x = (target.bbox[0] + target.bbox[2]) / 2 - frame_w / 2
+        # Where the person is compared with where her body points: the head's yaw plus
+        # how far off center they are in the picture (+ = to her left)
+        side_deg = self.head.yaw + self.face_tracking.YAW_SIGN * error_x * self.face_tracking.DEG_PER_PIXEL
+        if abs(side_deg) < BODY_TURN_START_DEG:
+            self.off_side_since = None
+            return False
+        if self.off_side_since is None:
+            self.off_side_since = now
+        if now - self.off_side_since < BODY_TURN_HOLD_SEC:
+            return False
+        self.off_side_since = None
+
+        turn_sec = max(0.8, abs(side_deg) / BODY_TURN_DEG_PER_SEC)
+        direction = BODY_TURN_SIGN * (1 if side_deg > 0 else -1)
+        print(f"Turning to face {person or 'you'} ({abs(side_deg):.0f} degrees {'left' if side_deg > 0 else 'right'})")
+        self.guard.drive(0, direction * BODY_TURN_SPEED, round(turn_sec * 1000), degree=direction * round(abs(side_deg)))
+        # Head back to center over the same time, so the eyes stay on the person while the body turns
+        self.head.reset(yaw=0, pitch=self.head.pitch)
+        check(self.misty.move_head(pitch=self.head.pitch, roll=0, yaw=0, duration=turn_sec, units="degrees"))
+        self.paused_until = now + turn_sec + BODY_SETTLE_SEC  # frames during the turn are blurred and late
+        return True
+
+    def start_following(self, choose=None):
         """COME: drive toward the face and stop SAFE_DISTANCE_CM away from it.
-        The body turns toward the face, so the head looks straight ahead (yaw 0) and only tilts."""
+        The body turns toward the face, so the head looks straight ahead (yaw 0) and only tilts.
+
+        choose: optional function(faces) -> the face to follow, or None. The navigator uses it
+        to approach the closest person Misty hasn't talked with yet; by default it's the closest face.
+        """
         with self.lock:
             self.paused_until = 0.0
             self.follow_finished = False
+            self.last_follow_reason = ""  # so an old result can't be mistaken for this one's
+            self.choose = choose
             self.following_until = time.monotonic() + FOLLOW_MAX_SEC
             self.head.reset(yaw=0, pitch=self.head.pitch)
             check(self.misty.move_head(pitch=self.head.pitch, roll=0, yaw=0,
@@ -227,21 +388,32 @@ class FaceFollower:
         """End COME and stop driving. Call with self.lock held."""
         self.following_until = 0.0
         self.follow_finished = True
+        self.last_follow_reason = reason
+        self.choose = None
         print(f"COME finished: {reason}")
-        check(self.misty.stop())
+        self.guard.cancel()
+        if reason.startswith("reached"):
+            self.memory.mark(self.current_person, "talked")
 
     def drive_toward(self, target, distance_cm, frame_w):
         """One step of following: steer toward the face, slow down near it. Call with self.lock held."""
         if distance_cm <= SAFE_DISTANCE_CM:
             self.stop_following(f"reached you ({distance_cm:.0f} cm away)")
             return
+        # The distance sensors measure for real, but they can't tell the person from something
+        # (or someone) in between. If they roughly agree with the face's distance, we've arrived;
+        # if they say much closer, something is in the way and the guard pauses for it instead.
+        front_cm = self.guard.front_cm()
+        if front_cm is not None and front_cm <= SAFE_DISTANCE_CM and distance_cm <= front_cm + ARRIVE_MATCH_CM:
+            self.stop_following(f"reached you ({front_cm:.0f} cm away, by distance sensor)")
+            return
         error_x = (target.bbox[0] + target.bbox[2]) / 2 - frame_w / 2
         side_deg = self.face_tracking.YAW_SIGN * error_x * self.face_tracking.DEG_PER_PIXEL  # + = face is to her left
         turn = max(-FOLLOW_MAX_TURN, min(FOLLOW_MAX_TURN, FOLLOW_TURN_GAIN * side_deg))
         speed = COME_SPEED * min(1.0, (distance_cm - SAFE_DISTANCE_CM) / SLOW_DOWN_CM)
         speed = max(FOLLOW_MIN_SPEED, speed)
-        check(self.misty.drive_time(linearVelocity=round(speed), angularVelocity=round(turn),
-                                    timeMs=FOLLOW_DRIVE_MS))
+        # target_cm: the guard steers around obstacles, but not away from the person herself
+        self.guard.drive(round(speed), round(turn), FOLLOW_DRIVE_MS, target_cm=distance_cm)
 
     def loop(self):
         face_tracking = self.face_tracking
@@ -261,13 +433,21 @@ class FaceFollower:
                     now = time.monotonic()
                     if now < self.paused_until:
                         continue  # a gesture reaction started while we were looking
+                    self.faces, self.faces_time = faces, now
+                    if self.following() and self.choose:
+                        target = self.choose(faces)  # e.g. the closest person she hasn't met yet
+                        distance_cm = (face_tracking.estimate_distance_cm(target.bbox, frame.shape[1])
+                                       if target else 0.0)
                     if target:
                         self.last_face_time = now
+                        self.current_person = getattr(target, "person_id", None)
                     if 0 < self.following_until <= now:
                         self.stop_following(f"gave up after {FOLLOW_MAX_SEC} s")
                     elif self.following() and not self.sees_face():
                         self.stop_following("lost sight of your face")
                     following = self.following()
+                    if target and not following and self.face_with_body(target, distance_cm, frame.shape[1], now):
+                        continue  # the body is turning toward them; the head is already moving back to center
                     close_enough = 0 < distance_cm <= face_tracking.TRACKING_DISTANCE_THRESHOLD_CM
                     if target and (following or close_enough):
                         if following:
@@ -322,8 +502,9 @@ class MoveInProgress:
         return True
 
 
-def react(misty, event, follower=None):
-    """Send Misty the reaction for one gesture. Returns True if COME is following the person's face."""
+def react(misty, guard, event, follower=None):
+    """Send Misty the reaction for one gesture. Returns True if COME is following the person's face.
+    All driving goes through the safety guard, which pauses it while something is in the way."""
     if event in ("STOP", "COME", "GO_AWAY"):
         cancel_turn()
     follow = event == "COME" and follower is not None and follower.sees_face()
@@ -332,23 +513,24 @@ def react(misty, event, follower=None):
         # Except COME: if Misty sees the person's face, she drives toward it, stopping at a safe distance.
         if event == "STOP":
             follower.pause(STOP_FREEZE_SEC)
+            follower.hold_body(BODY_STOP_SEC)  # STOP means stop: no turning to face people for a while either
         elif follow:
-            follower.start_following()
+            follower.follow_gesturer()  # the person whose hand made the gesture
         elif event == "COME":
             follower.pause(COME_TIME_MS / 1000, yaw=0, pitch=HEAD_UP)
         elif event == "GO_AWAY":
             follower.pause(GO_AWAY_TIME_MS / 1000)  # she turns away, so there's no face to follow
     if event == "STOP":
-        check(misty.stop())
+        guard.cancel()       # stops driving, and a paused drive can't resume later
         check(misty.halt())  # also stops the head mid-tilt
     elif event == "WAVE":
         greet(misty)
     elif event == "COME" and follow:
         check(misty.change_led(red=0, green=0, blue=255))  # the follower does the driving
     elif event == "COME":
-        come_forward(misty)
+        come_forward(misty, guard)
     elif event == "GO_AWAY":
-        go_away(misty)
+        go_away(misty, guard)
     return follow
 
 
@@ -361,11 +543,14 @@ class PetReactions:
     def __init__(self, misty):
         self.misty = misty                # None = only print reactions
         self.personality = PetPersonality()
+        self.on_reaction = None           # optional function() called when a reaction starts (pauses navigation)
 
     def handle_touch(self, location):
         reaction = self.personality.react_to_touch(location)
         if reaction is None:
             return  # still cooling down from the last reaction
+        if self.on_reaction:
+            self.on_reaction()
         print(f"PET {location}: {reaction['emotion']} -> \"{reaction['message']}\" ({reaction['action']})")
         if self.misty:
             try:
@@ -426,14 +611,21 @@ def main():
     parser.add_argument("--webcam", action="store_true", help="use this computer's webcam, not Misty's camera")
     parser.add_argument("--no-robot", action="store_true", help="only print gestures, don't send commands")
     parser.add_argument("--no-faces", action="store_true", help="don't turn Misty's head toward faces")
+    parser.add_argument("--navigate", action="store_true",
+                        help="Misty looks for people and goes to them by herself (toggle with n)")
     args = parser.parse_args()
     if not args.no_robot and not args.ip:
         parser.error("--ip is required unless you use --no-robot")
     if args.no_robot and not args.webcam:
         parser.error("--no-robot needs --webcam (there's no Misty camera without the robot)")
+    if args.navigate and (args.no_robot or args.no_faces):
+        parser.error("--navigate needs the robot and face tracking (drop --no-robot / --no-faces)")
 
     misty = None if args.no_robot else Robot(args.ip)
+    guard = None
     if misty:
+        guard = SafetyGuard(misty)
+        guard.start()  # from here on, all driving goes through the guard
         move_head(misty, HEAD_LEVEL, 1.0)  # so COME's head lift starts from level
     if args.webcam:
         source = 0
@@ -441,6 +633,7 @@ def main():
         print("Starting Misty's camera stream...")
         source = start_video_stream(misty)
 
+    memory = PeopleMemory()  # who Misty has talked with; kept in memory only, gone when the program stops
     pet = PetReactions(misty)
     if misty:
         start_touch_sensors(misty, pet)
@@ -451,9 +644,20 @@ def main():
         print("Loading face recognition...")
         face_tracking = load_face_tracking()
         if face_tracking:
-            follower = FaceFollower(misty, perception, face_tracking)
+            follower = FaceFollower(misty, guard, memory, perception, face_tracking)
+    navigator = None
+    if follower:
+        def say_hello(returning):
+            greet(misty, "Hi again! Nice to see you." if returning else "Hi! I'm Misty! Nice to meet you!")
+        navigator = Navigator(follower, guard, memory, say_hello)
+        pet.on_reaction = lambda: navigator.hold(PET_HOLD_SEC)  # pet reactions can move her too
+        navigator.start()
+        if args.navigate:
+            navigator.set_enabled(True)
+    elif args.navigate:
+        print("Navigation is off: it needs face tracking, which couldn't load")
     print("Ready. Show a gesture (STOP, WAVE, COME, GO_AWAY) or pet Misty's head/chin.")
-    print("Keys in the video window: h = head pat, c = chin pat, q = quit.")
+    print("Keys in the video window: h = head pat, c = chin pat, n = navigation on/off, q = quit.")
     in_progress = MoveInProgress()
     try:
         while perception.last_key != "q":
@@ -465,6 +669,11 @@ def main():
                 pet.handle_touch("head")
             elif perception.last_key == "c":
                 pet.handle_touch("chin")
+            elif perception.last_key == "n" and navigator:
+                navigator.set_enabled(not navigator.enabled)
+                if not navigator.enabled:
+                    follower.pause(0.1)  # ends an approach in progress
+                    guard.cancel()       # and stops whatever she was driving
             if not event:
                 continue
             if not in_progress.allows(event, time.monotonic()):
@@ -473,18 +682,26 @@ def main():
             print(event)
             if misty:
                 try:
-                    following = react(misty, event, follower)
+                    following = react(misty, guard, event, follower)
+                    if follower and follower.sees_face() and event in ("WAVE", "GO_AWAY"):
+                        # remember the person who made the gesture, not just whoever she's looking at
+                        memory.mark(follower.gesturer_id(), "talked" if event == "WAVE" else "sent away")
+                    if navigator:
+                        navigator.on_gesture(event, REACTION_SEC[event], following)
                     if event == "COME" and not following:
                         in_progress.end("COME", time.monotonic(), COME_TIME_MS / 1000)  # the fixed drive is shorter
                 except requests.RequestException as error:
                     print(f"  Misty didn't respond: {error}")  # keep going, don't crash the demo
     finally:
+        if navigator:
+            navigator.close()
         if follower:
             follower.close()
         perception.close()
         cancel_turn()
         if misty:
             try:
+                guard.close()  # cancels any drive, paused or not, and stops Misty
                 misty.unregister_event("PetTouch")
                 misty.stop()  # never leave Misty driving
                 if not args.webcam:

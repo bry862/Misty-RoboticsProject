@@ -1,0 +1,315 @@
+"""Safety guard for Misty"""
+import threading
+import time
+
+import requests
+from mistyPy.EventFilters import EventFilters
+from mistyPy.Events import Events
+
+# --- Settings (tune on the robot) ---
+STOP_CM = 40            # stop if something is closer than this (front or back)
+CLEAR_CM = 60           # ...and only resume once it's farther than this (so it doesn't stutter at the edge)
+CLEAR_SEC = 1.0         # how long the way must stay clear before resuming
+MAX_PAUSE_SEC = 10.0    # give up a paused drive after this long
+STALE_SEC = 1.5         # a sensor with no reading for this long counts as blocked
+SENSOR_DEBOUNCE_MS = 50 # how often Misty sends each sensor's reading
+CHECK_SEC = 0.05        # how often the guard checks the sensors while driving
+MIN_DRIVE_MS = 100      # Misty refuses drive commands shorter than this
+
+AVOID_CM = 80           # start steering away from things closer than this
+AVOID_MAX_TURN = 40     # strongest steering, as angular velocity (% of max). + = left
+AVOID_TARGET_MARGIN_CM = 30  # a reading this close to the target's distance is the target, not an obstacle
+AVOID_RESEND_DELTA = 8  # only re-send the drive when the steering changed at least this much...
+AVOID_RESEND_SEC = 0.3  # ...and not more often than this
+
+FRONT_SENSORS = ("front_left", "front_center", "front_right")
+BACK_SENSORS = ("back",)
+_SENSOR_FILTERS = {
+    "front_left": EventFilters.TimeOfFlightPosition.FrontLeft,
+    "front_center": EventFilters.TimeOfFlightPosition.FrontCenter,
+    "front_right": EventFilters.TimeOfFlightPosition.FrontRight,
+    "back": EventFilters.TimeOfFlightPosition.Back,
+}
+FAR_CM = 999.0          # what we store when a sensor sees nothing in range
+_NOTHING_IN_RANGE = {101, 102, 103, 104}  # status codes meaning "no target close enough to measure"
+
+
+class Drive:
+    """One drive command the guard is looking after."""
+
+    def __init__(self, linear, angular, time_ms, degree, arrive_cm, now, target_cm=None):
+        self.linear, self.angular, self.degree = linear, angular, degree
+        self.arrive_cm = arrive_cm
+        self.target_cm = target_cm  # how far away the person she's driving to is (not avoided)
+        self.end = now + time_ms / 1000
+        self.state = "running"     # "running", "paused" or "done"
+        self.sent = False          # has the current part of the drive been sent to Misty?
+        self.sent_angular = angular  # the turn actually sent (requested turn + steering)
+        self.sent_at = 0.0
+        self.reason = ""           # why it finished (for printing)
+        self.remaining_sec = 0.0   # time left when it was paused
+        self.paused_at = 0.0
+        self.clear_since = None    # while paused: when the way became clear
+
+    @property
+    def sensors(self):
+        """The sensors that watch the direction this drive moves in."""
+        if self.linear > 0:
+            return FRONT_SENSORS
+        if self.linear < 0:
+            return BACK_SENSORS
+        return ()  # turning in place
+
+
+class SafetyGuard:
+    """Misty's driving"""
+
+    def __init__(self, misty, clock=time.monotonic):
+        self.misty = misty
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.distances = {}         # sensor -> (distance_cm, time of reading)
+        self.drive_cmd = None       # the Drive in progress, or None
+        self.on_finish = None       # optional callback(reason) when a drive ends early (arrived, bump, gave up)
+        self._warned_stale = False
+        self._steering = 0          # last steering printed, so it's only printed when it starts/ends
+        self._running = False
+        self._thread = None
+
+
+    def start(self):
+        """Subscribe to the distance and bump sensors and start watching."""
+        for name, condition in _SENSOR_FILTERS.items():
+            self.misty.register_event(
+                event_type=Events.TimeOfFlight, event_name=f"Guard_{name}", condition=[condition],
+                debounce=SENSOR_DEBOUNCE_MS, keep_alive=True,
+                callback_function=lambda data, name=name: self.unpack_distance_message(name, data))
+        self.misty.register_event(
+            event_type=Events.BumpSensor, event_name="Guard_bump", debounce=0, keep_alive=True,
+            callback_function=self.unpack_bump_message)
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+        self.cancel("shutting down")
+        for name in list(_SENSOR_FILTERS) + ["bump"]:
+            try:
+                self.misty.unregister_event(f"Guard_{name}")
+            except Exception:
+                pass  # already gone; nothing to clean up
+
+    
+
+    def unpack_distance_message(self, name, data):
+        """Called by Misty for each distance reading: take out the distance and status."""
+        message = data.get("message", {})
+        if isinstance(message, dict):
+            self.update_distance(name, message.get("distanceInMeters"), message.get("status"))
+
+    def update_distance(self, name, meters, status):
+        """take distance reading from Misty and store it, or ignore it if it's stale or unreliable"""
+        if status == 0 and meters is not None:
+            cm = meters * 100
+        elif status in _NOTHING_IN_RANGE:
+            cm = FAR_CM
+        else:
+            return  # unreliable reading: keep the last one (it goes stale if this continues)
+        with self.lock:
+            self.distances[name] = (cm, self.clock())
+
+    def unpack_bump_message(self, data):
+        """Called by Misty for each bump event: react only when a bump sensor is pressed."""
+        message = data.get("message", {})
+        if isinstance(message, dict) and message.get("isContacted"):
+            self.bumped(message.get("sensorName", "bump sensor"))
+
+    def bumped(self, sensor_name="bump sensor"):
+        """A bump sensor was pressed: stop and cancel the drive, don't resume (also used by tests)."""
+        with self.lock:
+            if self.drive_cmd and self.drive_cmd.state != "done":
+                self._finish(f"bumped into something ({sensor_name})", stop=True)
+
+    def nearest_cm(self, sensors):
+        """Closest reading among these sensors, or None if any of them has gone quiet."""
+        now = self.clock()
+        readings = [self.distances.get(name) for name in sensors]
+        if any(r is None or now - r[1] > STALE_SEC for r in readings):
+            return None
+        return min(cm for cm, _ in readings)
+
+    def front_cm(self):
+        """Closest thing in front of Misty in cm (FAR_CM if nothing), or None if there's no data."""
+        with self.lock:
+            return self.nearest_cm(FRONT_SENSORS)
+
+    def blocked(self, sensors, limit_cm):
+        #check if there is an obstacle in front of Misty, if there is, return True, else return False
+        if not sensors:
+            return False
+        cm = self.nearest_cm(sensors)
+        if cm is None:
+            if not self._warned_stale:
+                print("  Safety: no distance readings from Misty, so she won't drive until they come back")
+                self._warned_stale = True
+            return True
+        self._warned_stale = False
+        return cm < limit_cm
+
+    def avoid_turn(self, d):
+        """pick a turn to steer around obstacles while driving forward or backward, or 0 if the way is clear.
+        0 - straight
+        positive - left
+        negative - right"""
+        
+        if d.linear <= 0 or d.degree is not None or d.arrive_cm is not None:
+            return 0  # only for driving forward; COME with no face drives straight at what's ahead
+        now = self.clock()
+        cm, push = {}, {}
+        for name in FRONT_SENSORS:
+            reading = self.distances.get(name)
+            if reading is None or now - reading[1] > STALE_SEC:
+                return 0  # no data: the pause check handles it
+            cm[name] = reading[0]
+            if d.target_cm is not None and cm[name] >= d.target_cm - AVOID_TARGET_MARGIN_CM:
+                cm[name] = FAR_CM  # that's the person she's driving to, not an obstacle
+            # 0 at AVOID_CM or farther, 1 at STOP_CM or closer
+            push[name] = max(0.0, min(1.0, (AVOID_CM - cm[name]) / (AVOID_CM - STOP_CM)))
+        steer = push["front_right"] - push["front_left"]  # obstacle on the right -> turn left
+        if push["front_center"] > 0:
+            # Something straight ahead: go around it on the side with more room
+            steer += push["front_center"] if cm["front_left"] >= cm["front_right"] else -push["front_center"]
+        steer = max(-1.0, min(1.0, steer))
+        return round(steer * AVOID_MAX_TURN)
+
+    # --- Driving ---
+
+    def drive(self, linear, angular, time_ms, degree=None, arrive_cm=None, target_cm=None):
+        """Drive like misty.drive_time(), but steered around obstacles and paused while
+        something is too close in the way.
+
+        arrive_cm: when driving forward, end the drive (as "arrived") once something is
+        this close in front, rather than pausing for it. Used by COME with no face to follow.
+        target_cm: how far away the person she's driving to is, so she doesn't steer away from them.
+        """
+        with self.lock:
+            now = self.clock()
+            old = self.drive_cmd
+            new = Drive(linear, angular, time_ms, degree, arrive_cm, now, target_cm)
+            if old and old.state == "paused" and new.sensors and new.sensors == old.sensors:
+                # Still blocked the same way: stay paused rather than starting the wait over.
+                # (Face following sends a new drive several times a second.)
+                new.state, new.paused_at, new.clear_since = "paused", old.paused_at, old.clear_since
+                new.remaining_sec = time_ms / 1000
+            was_moving = old is not None and old.state == "running" and old.sent
+            self.drive_cmd = new
+            self._step()  # checks the way before anything is sent
+            if was_moving and not new.sent and new.state != "done":
+                self._send_stop()  # the new drive is blocked: don't let Misty carry on with the old one
+
+    def cancel(self, reason="cancelled"):
+        """Stop driving and forget the drive, paused or not, so it can never resume (e.g. STOP gesture)."""
+        with self.lock:
+            self.drive_cmd = None
+            self._send_stop()
+
+    def driving(self):
+        """True while a drive is running or paused."""
+        with self.lock:
+            return self.drive_cmd is not None and self.drive_cmd.state != "done"
+
+    def _loop(self):
+        while self._running:
+            time.sleep(CHECK_SEC)
+            try:
+                with self.lock:
+                    self._step()
+            except requests.RequestException as error:
+                print(f"  Misty didn't respond: {error}")
+
+    def _step(self):
+        """Check the current drive against the sensors once. Call with the lock held (also used by tests)."""
+        d = self.drive_cmd
+        if d is None or d.state == "done":
+            return
+        now = self.clock()
+
+        if d.state == "running":
+            if d.sent and now >= d.end:
+                d.state = "done"  # Misty finished the drive by herself
+                return
+            if d.arrive_cm is not None and d.linear > 0:
+                cm = self.nearest_cm(FRONT_SENSORS)
+                if cm is not None and cm <= d.arrive_cm:
+                    self._finish(f"arrived ({cm:.0f} cm away)", stop=d.sent)
+                    return
+            if self.blocked(d.sensors, STOP_CM):
+                if d.sent:
+                    self._send_stop()
+                d.state, d.sent = "paused", False
+                d.paused_at, d.clear_since = now, None
+                d.remaining_sec = max(0.0, d.end - now)
+                print(f"  Safety: paused, {self._describe(d)}")
+                return
+            angular = self._steered(d)
+            if not d.sent:
+                self._send_drive(d, d.end - now, angular)
+            elif abs(angular - d.sent_angular) >= AVOID_RESEND_DELTA and now - d.sent_at >= AVOID_RESEND_SEC:
+                self._send_drive(d, d.end - now, angular)  # steering changed: update the drive
+            return
+
+        # Paused: wait until the way has been clear for CLEAR_SEC, then resume
+        if now - d.paused_at > MAX_PAUSE_SEC:
+            self._finish(f"gave up, the way stayed blocked for {MAX_PAUSE_SEC:.0f} s", stop=False)
+            return
+        if self.blocked(d.sensors, CLEAR_CM):
+            d.clear_since = None
+            return
+        if d.clear_since is None:
+            d.clear_since = now
+        if now - d.clear_since >= CLEAR_SEC:
+            print("  Safety: the way is clear, continuing")
+            d.state = "running"
+            d.end = now + d.remaining_sec
+            self._send_drive(d, d.remaining_sec, self._steered(d))
+
+    def _steered(self, d):
+        """The turn to send for drive d: what was asked for, plus steering around obstacles."""
+        steer = self.avoid_turn(d)
+        if steer and not self._steering:
+            print(f"  Safety: steering {'left' if steer > 0 else 'right'} around something ahead")
+        elif not steer and self._steering:
+            print("  Safety: way ahead is clear again")
+        self._steering = steer
+        return max(-100, min(100, d.angular + steer))
+
+    def _send_drive(self, d, seconds, angular=None):
+        angular = d.angular if angular is None else angular
+        time_ms = max(MIN_DRIVE_MS, round(seconds * 1000))
+        kwargs = dict(linearVelocity=d.linear, angularVelocity=angular, timeMs=time_ms)
+        if d.degree is not None:
+            kwargs["degree"] = d.degree
+        self.misty.drive_time(**kwargs)
+        d.sent, d.sent_angular, d.sent_at = True, angular, self.clock()
+
+    def _send_stop(self):
+        self.misty.stop()
+
+    def _finish(self, reason, stop):
+        d = self.drive_cmd
+        d.state, d.reason = "done", reason
+        if stop:
+            self._send_stop()
+        print(f"  Safety: drive ended, {reason}")
+        if self.on_finish:
+            self.on_finish(reason)
+
+    def _describe(self, d):
+        cm = self.nearest_cm(d.sensors)
+        side = "ahead" if d.linear > 0 else "behind"
+        if cm is None:
+            return "no distance readings"
+        return f"something {cm:.0f} cm {side}"

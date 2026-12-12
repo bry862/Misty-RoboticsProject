@@ -13,7 +13,7 @@
 
 Gestures override it:
 STOP stops all of it for STOP_PAUSE_SEC,
-GO_AWAY makes her search for someone else, COME is handled
+GO_AWAY makes her search for someone else, TWIRL pauses it for the spin, COME is handled
 by FaceFollower and ends like an approach. All driving goes through the SafetyGuard.
 """
 
@@ -97,6 +97,9 @@ class Navigator:
             self.set_state("approach")
         elif gesture == "COME":
             self.hold(reaction_sec)
+            self.set_state("search")
+        elif gesture == "TWIRL":
+            self.hold(reaction_sec)  # she's spinning: no autonomous moves until it's done
             self.set_state("search")
 
     def start(self):

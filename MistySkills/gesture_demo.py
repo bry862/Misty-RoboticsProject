@@ -7,7 +7,8 @@ Hand gestures (seen by the camera):
                the beckoning hand), turning to keep it ahead of her, and stops 50 cm away
                (or, if she can't see a face, drives forward until something is 50 cm ahead,
                slowly lifting her head to look up at you)
-    GO_AWAY -> Misty backs up for 1 second, says goodbye and turns around (180 degrees)
+    GO_AWAY -> Misty backs up for 1.5 seconds, says goodbye and turns around (180 degrees)
+    TWIRL   -> (index finger drawing circles) purple LED, Misty spins in place
 
 Face tracking (see ./Greeting/face_tracking.py):
     Misty turns her head toward the closest face within 1 m, and remembers new faces.
@@ -26,6 +27,7 @@ import os
 import sys
 import threading
 import time
+import random
 import traceback
 from pathlib import Path
 
@@ -97,6 +99,26 @@ REQUEST_TIMEOUT_SEC = 3
 CALLER_MAX_FACE_WIDTHS = 4.0  # the hand must be within this many face widths of a face to be that person's
 KEEP_TRACK_FACE_WIDTHS = 3.0  # following someone unrecognized: the face may move this far between checks
 
+# --- TWIRL: spin in place ---
+SPIN_SPEED = 60          # asked for; the safety guard caps turning at 30 (MAX_TURN_SPEED), so she spins slower
+SPIN_TIME_MS = 9300
+
+# --- Idle behavior settings (only while navigation is off and she sees no face) ---
+IDLE_AFTER_SEC = 6.0           # quiet time after any reaction before idling starts
+IDLE_MIN_GAP_SEC = 3.0         # random pause between idle moves
+IDLE_MAX_GAP_SEC = 7.0
+IDLE_YAW_RANGE = 40            # how far Misty looks left/right, degrees
+IDLE_PITCH_RANGE = (-12, 8)    # up/down glance range, degrees
+IDLE_LED = (80, 80, 255)       # calm idle color
+
+BUSY_SEC = {
+    "STOP": 0.5,
+    "COME": COME_TIME_MS / 1000 + 0.5,
+    "GO_AWAY": GO_AWAY_TIME_MS / 1000 + 1.0,
+    "TWIRL": SPIN_TIME_MS / 1000 + 0.5,
+    "PET": 3.0,
+}
+
 
 # --- Pet reaction settings ---
 PET_LED_COLORS = {          # LED color per emotion, (red, green, blue)
@@ -109,7 +131,8 @@ EXCITED_DANCE_SEC = 2.0     # how long "walk-happy" plays before Misty resets to
 PET_HOLD_SEC = 4.0          # navigation waits this long after a pet reaction starts
 
 # How long each gesture reaction takes, so navigation waits for it to finish
-REACTION_SEC = {"STOP": STOP_FREEZE_SEC, "COME": COME_TIME_MS / 1000, "GO_AWAY": GO_AWAY_TIME_MS / 1000}
+REACTION_SEC = {"STOP": STOP_FREEZE_SEC, "COME": COME_TIME_MS / 1000, "GO_AWAY": GO_AWAY_TIME_MS / 1000,
+                "TWIRL": SPIN_TIME_MS / 1000}
 
 
 def request_with_timeout(verb, url, **kwargs):
@@ -515,10 +538,11 @@ class FaceFollower:
 
 class MoveInProgress:
     """Remembers the STOP / COME / GO_AWAY Misty is still doing.
-    GO_AWAY always finishes: a STOP or COME during it is ignored (the hand moving away
+    GO_AWAY always finishes: a STOP, COME or TWIRL during it is ignored (the hand moving away
     after GO_AWAY can look like COME, which used to cut the turn-around short)."""
 
-    MOVE_SEC = {"STOP": STOP_FREEZE_SEC, "COME": FOLLOW_MAX_SEC, "GO_AWAY": GO_AWAY_TIME_MS / 1000}
+    MOVE_SEC = {"STOP": STOP_FREEZE_SEC, "COME": FOLLOW_MAX_SEC, "GO_AWAY": GO_AWAY_TIME_MS / 1000,
+                "TWIRL": SPIN_TIME_MS / 1000}
 
     def __init__(self):
         self.move = None
@@ -534,7 +558,7 @@ class MoveInProgress:
         Also notes when STOP, COME or GO_AWAY starts (a new one replaces the old one,
         so STOP cuts a COME short)."""
         busy = now < self.until
-        if event in ("STOP", "COME") and busy and self.move == "GO_AWAY":
+        if event in ("STOP", "COME", "TWIRL") and busy and self.move == "GO_AWAY":
             return False
         if event in self.MOVE_SEC:
             self.move, self.until = event, now + self.MOVE_SEC[event]
@@ -544,7 +568,7 @@ class MoveInProgress:
 def react(misty, guard, event, follower=None):
     """Send Misty the reaction for one gesture. Returns True if COME is following the person's face.
     All driving goes through the safety guard, which pauses it while something is in the way."""
-    if event in ("STOP", "COME", "GO_AWAY"):
+    if event in ("STOP", "COME", "GO_AWAY", "TWIRL"):
         cancel_turn()
     follow = event == "COME" and follower is not None and follower.sees_face()
     if follower:
@@ -559,6 +583,8 @@ def react(misty, guard, event, follower=None):
             follower.pause(COME_TIME_MS / 1000, yaw=0, pitch=HEAD_UP)
         elif event == "GO_AWAY":
             follower.pause(GO_AWAY_TIME_MS / 1000)  # she turns away, so there's no face to follow
+        elif event == "TWIRL":
+            follower.pause(SPIN_TIME_MS / 1000)  # she's spinning: no face tracking or turning to face people
     if event == "STOP":
         guard.cancel()       # stops driving, and a paused drive can't resume later
         check(misty.halt())  # also stops the head mid-tilt
@@ -568,7 +594,66 @@ def react(misty, guard, event, follower=None):
         come_forward(misty, guard)
     elif event == "GO_AWAY":
         go_away(misty, guard)
+    elif event == "TWIRL":
+        spin(misty, guard)
     return follow
+
+
+def spin(misty, guard):
+    """TWIRL: purple LED, spin in place (through the safety guard, like every other drive)."""
+    check(misty.change_led(red=160, green=32, blue=240))
+    guard.drive(0, SPIN_SPEED, SPIN_TIME_MS)
+
+
+class IdleBehavior:
+    """When nothing has happened for a while, Misty looks around and fidgets."""
+
+    def __init__(self, misty):
+        self.misty = misty
+        self.quiet_until = time.monotonic() + IDLE_AFTER_SEC
+        self.next_move = 0.0
+        self.idling = False
+        self.head_off_center = False
+
+    def notify_activity(self, busy_sec):
+        """Call whenever a gesture or pet reaction starts; pauses idle for a while."""
+        self.quiet_until = time.monotonic() + busy_sec + IDLE_AFTER_SEC
+        if self.idling:
+            self.idling = False
+            if self.head_off_center:
+                self.head_off_center = False
+                move_head(self.misty, HEAD_LEVEL, 0.8)  # don't start a reaction while looking sideways
+
+    def tick(self):
+        """Call once per main-loop pass. Does one small movement every few seconds."""
+        now = time.monotonic()
+        if now < self.quiet_until:
+            return
+        if not self.idling:
+            self.idling = True
+            self.next_move = now
+            check(self.misty.change_led(*IDLE_LED))
+        if now < self.next_move:
+            return
+        self.next_move = now + random.uniform(IDLE_MIN_GAP_SEC, IDLE_MAX_GAP_SEC)
+        random.choice([self.look_around, self.look_around, self.glance_up, self.fidget_arm])()
+
+    def look_around(self):
+        yaw = random.uniform(-IDLE_YAW_RANGE, IDLE_YAW_RANGE)
+        pitch = random.uniform(*IDLE_PITCH_RANGE)
+        self.head_off_center = True
+        check(self.misty.move_head(pitch=pitch, roll=0, yaw=yaw,
+                                   duration=random.uniform(2.5, 4.0), units="degrees"))
+
+    def glance_up(self):
+        self.head_off_center = True
+        check(self.misty.move_head(pitch=HEAD_UP, roll=random.uniform(-10, 10), yaw=0,
+                                   duration=1.5, units="degrees"))
+
+    def fidget_arm(self):
+        check(self.misty.move_arms(rightArmPosition=12, rightArmVelocity=30))
+        threading.Timer(1.2, lambda: self.misty.move_arms(
+            rightArmPosition=60, rightArmVelocity=30)).start()
 
 
 class PetReactions:
@@ -577,8 +662,9 @@ class PetReactions:
     Has a handle_touch(location) method so TouchListener can drive it directly.
     """
 
-    def __init__(self, misty):
+    def __init__(self, misty, idle=None):
         self.misty = misty                # None = only print reactions
+        self.idle = idle
         self.personality = PetPersonality()
         self.on_reaction = None           # optional function() called when a reaction starts (pauses navigation)
 
@@ -588,6 +674,8 @@ class PetReactions:
             return  # still cooling down from the last reaction
         if self.on_reaction:
             self.on_reaction()
+        if self.idle:
+            self.idle.notify_activity(BUSY_SEC["PET"])
         print(f"PET {location}: {reaction['emotion']} -> \"{reaction['message']}\" ({reaction['action']})")
         if self.misty:
             try:
@@ -646,7 +734,7 @@ def open_perception(source, rotate=None, attempts=5):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Misty reacts to STOP, COME and GO_AWAY gestures.")
+    parser = argparse.ArgumentParser(description="Misty reacts to STOP, COME, GO_AWAY and TWIRL gestures.")
     parser.add_argument("--ip", help="Misty's IP address")
     parser.add_argument("--webcam", action="store_true", help="use this computer's webcam, not Misty's camera")
     parser.add_argument("--no-robot", action="store_true", help="only print gestures, don't send commands")
@@ -674,7 +762,8 @@ def main():
         source = start_video_stream(misty)
 
     memory = PeopleMemory()  # who Misty has talked with; kept in memory only, gone when the program stops
-    pet = PetReactions(misty)
+    idle = IdleBehavior(misty) if misty else None
+    pet = PetReactions(misty, idle)
     if misty:
         start_touch_sensors(misty, pet)
 
@@ -698,13 +787,20 @@ def main():
             navigator.set_enabled(True)
     elif args.navigate:
         print("Navigation is off: it needs face tracking, which couldn't load")
-    print("Ready. Show a gesture (STOP, COME, GO_AWAY) or pet Misty's head/chin.")
+    print("Ready. Show a gesture (STOP, COME, GO_AWAY, TWIRL) or pet Misty's head/chin.")
     print("Keys in the video window: h = head pat, c = chin pat, n = navigation on/off, q = quit.")
     in_progress = MoveInProgress()
     try:
         last_frame, frame_seen_at, warned_no_video = None, time.monotonic(), False
         while perception.last_key != "q":
             event = perception.poll()
+            if idle and not (navigator and navigator.enabled) and not (follower and follower.sees_face()):
+                try:
+                    idle.tick()  # look around / fidget, but not while navigating or looking at someone
+                except requests.RequestException as error:
+                    print(f"  Misty didn't respond: {error}")
+            elif idle:
+                idle.notify_activity(0)  # navigating or looking at someone: no idling for a while
             if perception.last_frame is not last_frame:
                 last_frame, frame_seen_at, warned_no_video = perception.last_frame, time.monotonic(), False
             elif not warned_no_video and time.monotonic() - frame_seen_at > NO_VIDEO_WARN_SEC:
@@ -733,6 +829,8 @@ def main():
             print(event)
             if misty:
                 try:
+                    if idle:
+                        idle.notify_activity(BUSY_SEC.get(event, 2.0))
                     following = react(misty, guard, event, follower)
                     if follower and follower.sees_face() and event == "GO_AWAY":
                         # remember the person who made the gesture, not just whoever she's looking at

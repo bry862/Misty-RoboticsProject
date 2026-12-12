@@ -1,0 +1,308 @@
+"""Navigator: lets Misty look for people and go to them
+
+    SEARCH  Stop and look around with her head (left, ahead, right; up and down). If she sees
+            a new face, turn the body toward it and APPROACH. If not, face ahead and drive
+            forward a bit with the head still. Then stop, look around again, and repeat.
+            Something in the way: stop, back up, look around, then turn left or right (toward
+            the side with more room) and drive on.
+    APPROACH Drive to the closest person she hasn't talked with yet (FaceFollower does
+            the driving, through the safety guard) and stop at a safe distance.
+    ENGAGE  Greet them ("Hi! I'm Misty! ..." the first time she meets someone, "Did you miss
+            me?" after that), then stay for ENGAGE_SEC so they can use gestures or pet her.
+            If nothing happens, turn away and search again
+
+Gestures override it:
+STOP stops all of it for STOP_PAUSE_SEC,
+GO_AWAY makes her search for someone else, TWIRL pauses it for the spin, COME is handled
+by FaceFollower and ends like an approach. All driving goes through the SafetyGuard.
+"""
+
+import threading
+import time
+
+import requests
+
+SEARCH_FORWARD_SPEED = 10  # forward speed while searching (% of max)
+SEARCH_FORWARD_MS = 4000   # how long she drives forward before stopping to look around again
+OBSTACLE_TURN_CM = 70      # something in front closer than this: stop and turn away (the guard stops at 50)
+OBSTACLE_TURN_DEG = 60     # how far to turn away from an obstacle
+SEARCH_TURN_SPEED = 30     # angular velocity while turning (% of max; 20 doesn't move her)
+SEARCH_TURN_MS = 3000      # time allowed for one turn
+LOOK_SEC = 1.0             # after stopping, wait this long before looking around (video catches up)
+ENGAGE_SEC = 10.0          # how long she stays with someone if they don't do anything
+LEAVE_TURN_DEG = 120       # turn away this far before searching again
+STOP_PAUSE_SEC = 15.0      # after a STOP gesture, no autonomous movement for this long
+SKIP_UNKNOWN_SEC = 60.0    # after approaching someone she couldn't recognize, ignore unrecognized faces this long
+STEP_SEC = 0.2             # how often the navigator makes a decision
+GREET_WAIT_SEC = 4.0       # after reaching someone, wait up to this long for face recognition before saying hi
+MIN_FACE_CONFIDENCE = 0.7       # only approach faces the detector is this sure of (det_score, 0-1)
+TURN_CLEAR_CM = 30         # before turning on the spot, back up only if something in front is closer than this
+BACKUP_SPEED = 10          # backing-up speed (% of max): slow, she can't see behind her (6 didn't move her)
+BACKUP_MS = 3000           # each back-up lasts this long
+MAX_BACKUPS = 4            # back up at most this many times in a row, then turn anyway...
+TURN_STUCK_CM = 25         # ...unless something is still this close: then she's stuck, and navigation stops
+SCAN_POSITIONS = ((0, -25), (35, -25), (35, -10), (0, -10), (-35, -10), (-35, -25)) #heads positions in (yawn, degree)
+SCAN_DWELL_SEC = 1.5       # how long she looks in each direction
+DRIVE_HEAD = (0, -20)      # where the head looks (and stays) while she drives: ahead, a little up
+
+
+class Navigator:
+    """Search / approach / engage loop"""
+
+    def __init__(self, person_to_follow, guard, memory, greet, clock=time.monotonic):
+        self.follower, self.guard, self.memory, self.greet = person_to_follow, guard, memory, greet
+        self.clock = clock
+        self.enabled = False # True if the navigator is allowed to make autonomous decisions: search for people, moving and so on (false if she reacts to gestures)
+        self.state = "search"
+        self.wait_for = 0.0        # no autonomous decisions before this (a gesture reaction is playing)
+        self.moving = False          # searching: a turn/drive was sent and may still be running
+        self.last_move = None        # searching: "forward", "turn" or "backup"
+        self.turn_dir = 0            # turning away from an obstacle: +1 left, -1 right (0 = not turning)
+        self.backups = 0             # back-ups in a row to make room for a turn
+        self.avoid = None            # getting around an obstacle: "backup", "backing", "look", "turn", "turning"
+        self.looking = True          # searching: standing still and looking around
+        self.scan_index = -1         # where in SCAN_POSITIONS the head is looking
+        self.next_scan = 0.0         # when the head looks in the next direction
+        self.wait_for_gesture = 0.0
+        self.skip_unknown_for = 0.0
+        self.approach_unknown = False   # is the person she's approaching unrecognized (no ID)?
+        self.approach_person = None     # ID of who she set out to approach (None if unrecognized)
+        self.greet_until = 0.0          # reached someone: say hi once recognized, or at this time at the latest
+        self._running = False
+        self._thread = None
+
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        self.state, self.turn_dir, self.moving = "search", 0, False
+        self.last_move, self.backups, self.avoid = None, 0, None
+        self.start_looking(self.clock())
+        self.follower.face_body = not enabled  # searching does its own turning (see set_state)
+        print(f"Navigation {'on' if enabled else 'off'}")
+
+    def hold(self, seconds):
+        """Make no autonomous moves for some time"""
+        self.wait_for = max(self.wait_for, self.clock() + seconds)
+
+    def on_gesture(self, gesture, reaction_sec, following):
+        """Gesture interrupt the navigation"""
+        if gesture == "STOP":
+            self.hold(STOP_PAUSE_SEC)
+            self.set_state("search")
+        elif gesture == "GO_AWAY":
+            self.hold(reaction_sec)
+            self.set_state("search")  # she already turned around as part of GO_AWAY
+        elif gesture == "COME" and following:
+            self.approach_unknown = self.follower.current_person is None
+            self.set_state("approach")
+        elif gesture == "COME":
+            self.hold(reaction_sec)
+            self.set_state("search")
+        elif gesture == "TWIRL":
+            self.hold(reaction_sec)  # she's spinning: no autonomous moves until it's done
+            self.set_state("search")
+
+    def start(self):
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+
+    def _loop(self):
+        while self._running:
+            time.sleep(STEP_SEC)
+            try:
+                self.step()
+            except requests.RequestException as error:
+                print(f"  Misty didn't respond: {error}")
+
+
+    def pick(self, faces):
+        """The person to approach: the closest one she hasn't talked with, or None."""
+        # Unsure detections are often not faces at all (a picture, a pattern): don't drive to them
+        faces = [f for f in faces if getattr(f, "det_score", 1.0) >= MIN_FACE_CONFIDENCE]
+        if self.clock() < self.skip_unknown_for:
+            faces = [f for f in faces if getattr(f, "person_id", None) is not None]
+        return self.memory.closest_new_person(faces)
+
+    def step(self):
+        """Make one decision (the thread calls this every STEP_SEC)."""
+        now = self.clock()
+        if not self.enabled or now < self.wait_for:
+            return
+        if self.state == "approach":
+            self.step_approach(now)
+        elif self.state == "engage":
+            if self.greet_until:
+                self.step_greet(now)
+            if now >= self.wait_for_gesture and not self.guard.driving():
+                if self.room_to_turn():
+                    print("Navigation: nothing happened for a while, looking for someone else")
+                    self.guard.drive(0, SEARCH_TURN_SPEED, SEARCH_TURN_MS * 2, degree=LEAVE_TURN_DEG)
+                    self.set_state("search")
+                    self.moving = True
+        else:
+            self.step_search(now)
+
+    def step_greet(self, now):
+        """She reached someone: say hi as soon as face recognition knows who they are (hi is once
+        per person, so it must go to the right one). If it can't tell within GREET_WAIT_SEC, greet
+        anyway, as the person she set out to approach (or as someone unrecognized)."""
+        person = self.follower.current_person
+        if person is None and now < self.greet_until:
+            return  # give recognition a moment: the face is close and clear now
+        self.greet_until = 0.0
+        self.greet(person or self.approach_person)
+
+    def step_approach(self, now):
+        if self.follower.following():
+            return  # FaceFollower is still driving toward them
+        reason = self.follower.last_follow_reason
+        if self.approach_unknown:
+            # Couldn't tell who it was: don't walk straight back to the same unrecognized face
+            self.skip_unknown_for = now + SKIP_UNKNOWN_SEC
+        if reason.startswith("reached"):
+            # Say hi once she knows who this is (see step_greet), so it counts for the right person
+            self.greet_until = now + GREET_WAIT_SEC
+            self.set_state("engage")
+            self.wait_for_gesture = now + ENGAGE_SEC
+        else:
+            self.set_state("search")
+
+    def step_search(self, now):
+        """Stop and look around; if nobody's there, drive forward (or turn away from what's in
+        front), then stop and look around again."""
+        candidate = self.pick(self.follower.recent_faces())
+        if candidate is not None and (not self.guard.driving() or self.last_move == "forward"):
+            if self.guard.driving():
+                self.guard.cancel()  # stop driving on: she has seen someone
+            if self.follower.face_head_direction():
+                # She saw them with her head turned: turn the body that way first, then approach
+                self.last_move, self.moving = "turn", True
+                return
+            person = getattr(candidate, "person_id", None)
+            self.approach_unknown = person is None
+            self.approach_person = person
+            print(f"Navigation: approaching {person or 'someone new'}")
+            self.follower.start_following(choose=self.pick)
+            self.set_state("approach")
+            return
+        front = self.guard.front_cm()
+        if self.guard.driving():
+            if self.last_move == "forward" and front is not None and front < OBSTACLE_TURN_CM:
+                self.guard.cancel()  # something ahead: stop now
+                self.begin_avoiding(front)
+            else:
+                return  # still driving, backing up or turning
+        if self.moving:
+            self.moving = False
+            if self.avoid == "backing":
+                self.avoid = "look"  # backed away from it: now look around
+                self.start_looking(now)
+            elif self.avoid == "turning":
+                self.avoid = None    # turned away from it: carry on
+            elif self.avoid is None and self.last_move == "forward":
+                self.start_looking(now)  # she stopped somewhere new: look around before moving on
+        if self.looking:
+            self.step_look(now)
+            if self.looking:
+                return
+            if self.avoid == "look":
+                self.avoid = "turn"
+        if self.avoid == "backup":
+            if self.guard.rear_bumped():
+                print("Navigation: something is behind her too, not backing up")
+                self.avoid = "look"
+                self.start_looking(now)
+                return
+            print("Navigation: backing up from the obstacle")
+            self.guard.drive(-BACKUP_SPEED, 0, BACKUP_MS)
+            self.avoid, self.last_move, self.moving = "backing", "backup", True
+            return
+        if self.avoid == "turn":
+            print(f"Navigation: turning {'left' if self.turn_dir > 0 else 'right'} to get around the obstacle")
+            self.guard.drive(0, self.turn_dir * SEARCH_TURN_SPEED, SEARCH_TURN_MS,
+                             degree=self.turn_dir * OBSTACLE_TURN_DEG)
+            self.avoid, self.last_move, self.moving = "turning", "turn", True
+            return
+        if front is None:
+            return  # no distance readings (the guard won't drive without them)
+        if front < OBSTACLE_TURN_CM:
+            if self.last_move == "turn" and self.turn_dir:
+                self.avoid = "turn"  # just turned and it's still in the way: keep turning the same way
+            else:
+                self.begin_avoiding(front)
+            return
+        self.turn_dir = 0
+        print("Navigation: nobody here, driving forward")
+        self.guard.drive(SEARCH_FORWARD_SPEED, 0, SEARCH_FORWARD_MS, steer=False)  # straight: obstacles are handled here
+        self.last_move, self.moving = "forward", True
+
+    def begin_avoiding(self, front):
+        """Something is in the way: stop, back up, look around, then turn left or right."""
+        left, right = self.guard.sensor_cm("front_left"), self.guard.sensor_cm("front_right")
+        self.turn_dir = 1 if (left or 0) >= (right or 0) else -1
+        print(f"Navigation: obstacle {front:.0f} cm ahead, stopping; will turn {'left' if self.turn_dir > 0 else 'right'}")
+        self.avoid = "backup"
+
+    def start_looking(self, now):
+        """Begin looking around from where she stands (she isn't moving)."""
+        self.looking, self.scan_index = True, -1
+        self.next_scan = now + LOOK_SEC  # let the video catch up after the move first
+
+    def step_look(self, now):
+        """Look in each of SCAN_POSITIONS in turn (left, ahead, right; up and down), then face
+        ahead again so the head stays still while she drives. Sets self.looking = False when done."""
+        if now < self.next_scan:
+            return
+        self.scan_index += 1
+        if self.scan_index < len(SCAN_POSITIONS):
+            self.follower.look_to(*SCAN_POSITIONS[self.scan_index])
+            self.next_scan = now + SCAN_DWELL_SEC
+        else:
+            self.follower.look_to(*DRIVE_HEAD)
+            self.looking = False
+
+    def room_to_turn(self):
+        """Turning on the spot swings her front corners out, and the distance sensors aren't
+        checked during turns. If something is close in front, back up a little first.
+        Returns True if she can turn now, False if she started backing up instead."""
+        front = self.guard.front_cm()
+        if front is not None and front < TURN_CLEAR_CM and self.guard.rear_bumped():
+            print(f"Navigation: stuck, something {front:.0f} cm in front and she just bumped into something "
+                  "behind her. Navigation is off: move her and press n to start again.")
+            self.backups = 0
+            self.set_enabled(False)
+            return False
+        if front is not None and front < TURN_STUCK_CM and self.backups >= MAX_BACKUPS:
+            # Backing up didn't get her away from it, and turning this close would hit it
+            print(f"Navigation: stuck, something stays {front:.0f} cm in front even after backing up. "
+                  "Navigation is off: move her (or the obstacle) and press n to start again.")
+            self.backups = 0
+            self.set_enabled(False)
+            return False
+        if front is None or front >= TURN_CLEAR_CM or self.backups >= MAX_BACKUPS:
+            self.backups = 0
+            return True
+        self.backups += 1
+        print(f"Navigation: something {front:.0f} cm in front, backing up before turning")
+        self.guard.drive(-BACKUP_SPEED, 0, BACKUP_MS)
+        return False
+
+    def set_state(self, state):
+        if state != self.state:
+            print(f"Navigation: {self.state} -> {state}")
+        self.state = state
+        if state != "engage":
+            self.greet_until = 0.0  # left before saying hi (e.g. GO_AWAY): don't say it later
+        # Turning the body to face someone fits engaging with them, but would fight the search turns
+        self.follower.face_body = state != "search"
+        if state == "search":
+            self.moving = False
+            self.avoid = None
+            self.last_move = None  # so a gesture's own drive (e.g. GO_AWAY's turn) isn't cancelled
+            self.start_looking(self.clock())

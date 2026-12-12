@@ -27,6 +27,9 @@ FOCAL_LENGTH_PIXELS_640 = 600.0  # calibrated for a 640px-wide frame; scaled bel
 # Head limits (keep in sync with misty_client.move_head_safely)
 YAW_LIMIT = 40.0
 PITCH_LIMIT = 25.0
+PITCH_UP_LIMIT = 35.0           # looking up may go further (Misty allows 40), to keep a standing person's
+                                # face in view when she's close. Only gesture_demo uses this; main.py
+                                # goes through move_head_safely, which still clamps to 25.
 
 # Degrees of head rotation per image pixel, same for both axes.
 # Estimated from your log: ~157 px of shift for ~17 deg of yaw -> ~0.11 deg/px.
@@ -170,7 +173,7 @@ class HeadController:
 
         # Clamp the *state* so it can't wind up beyond the real limits
         new_yaw = clamp(self.yaw + yaw_delta, -YAW_LIMIT, YAW_LIMIT)
-        new_pitch = clamp(self.pitch + pitch_delta, -PITCH_LIMIT, PITCH_LIMIT)
+        new_pitch = clamp(self.pitch + pitch_delta, -PITCH_UP_LIMIT, PITCH_LIMIT)
 
         # Ignore tiny corrections
         if abs(new_yaw - self.yaw) < MIN_MOVE_DEG and abs(new_pitch - self.pitch) < MIN_MOVE_DEG:

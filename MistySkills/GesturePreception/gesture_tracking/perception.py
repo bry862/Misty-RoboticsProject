@@ -23,14 +23,8 @@ STOP_HOLD_SEC = 0.3        # how long the pose must be held before firing
 STOP_MAX_TILT_DEG = 35     # how far from vertical the hand may lean
 STOP_MAX_MOVE = 0.15       # how far the palm may drift while held, in hand sizes
 
-# WAVE (open hand moving side to side)
-WAVE_WINDOW_SEC = 2.0      # how much palm history to keep
-WAVE_MIN_SWINGS = 4        # direction changes needed (3 = right-left-right-left; 2 let hand repositioning count)
-WAVE_MIN_MOVE = 0.4        # smallest move that counts as a swing, in hand sizes
-WAVE_MAX_GAP_SEC = 0.3     # if the hand stops looking open for longer than this, the wave starts over
-WAVE_TURN_FRAMES = 2       # frames in a row showing the other side of the hand before it counts as turned around
-GESTURE_COOLDOWN_SEC = 4.0 # quiet time after a WAVE, COME or GO_AWAY before the same gesture can fire again
-AFTER_GESTURE_QUIET_SEC = 2.0  # after any gesture, WAVE/COME/GO_AWAY can't build up while the hand moves to its next pose (STOP still can)
+GESTURE_COOLDOWN_SEC = 4.0 # quiet time after a COME or GO_AWAY before the same gesture can fire again
+AFTER_GESTURE_QUIET_SEC = 2.0  # after any gesture, COME/GO_AWAY can't build up while the hand moves to its next pose (STOP still can)
 
 # COME and GO_AWAY (hand bending at the wrist and back). Which way the fingers
 FLICK_WINDOW_SEC = 1.5     # how much reach history to keep
@@ -38,6 +32,9 @@ FLICK_MIN_SWINGS = 2       # bend/straighten direction changes needed
 FLICK_MIN_BEND = 0.5       # smallest change in reach that counts, in palm widths
 FLICK_MAX_DRIFT = 1.0      # how far the palm may slide sideways meanwhile, in palm widths
 FLICK_MIN_DIRECTION_SHARE = 0.6  # share of frames in the window where the fingers must point the right way
+FLICK_MIN_FRAMES = 6       # a flick must be seen in at least this many frames (a hand glimpsed for a moment doesn't count)
+GO_AWAY_MIN_SWINGS = 3     # bend, straighten, bend again
+GO_AWAY_MIN_BEND = 0.7     # in palm widths
 FLICK_MIN_PALM_WIDTH = 0.4 # knuckles narrower than this (in hand sizes) mean the hand is turning over: the flick starts over
 
 # Landmark indices
@@ -185,63 +182,12 @@ def count_swings(xs, min_move):
     return swings
 
 
-class WaveDetector:
-    """Fires when an open hand swings side to side WAVE_MIN_SWINGS times,
-    keeping the same side of the hand toward Misty"""
-
-    def __init__(self):
-        self.history = deque()     # (time, palm x) for the last WAVE_WINDOW_SEC
-        self.cooldown_until = 0.0 
-        self.side = None           
-        self.other_side_frames = 0 
-
-    def reset(self):
-        """Forget the wave in progress."""
-        self.history.clear()
-        self.side = None
-        self.other_side_frames = 0
-
-    def update(self, points, now, palm_toward_camera=None):
-        """Update the wave detector with a new frame of hand points and the current time.
-        Returns True if a wave is detected."""
-        if now < self.cooldown_until:
-            return False
-        if points is not None and is_open_hand(points):
-            if self.history and now - self.history[-1][0] > WAVE_MAX_GAP_SEC:
-                self.reset()  # the hand wasn't open for a while
-            self.track_side(palm_toward_camera)
-            self.history.append((now, palm_center(points)[0]))
-        while self.history and now - self.history[0][0] > WAVE_WINDOW_SEC:
-            self.history.popleft()  # forget positions older than the window
-
-        if points is None or len(self.history) < 2:
-            return False
-        xs = [x for _, x in self.history]
-        if count_swings(xs, WAVE_MIN_MOVE * hand_size(points)) >= WAVE_MIN_SWINGS:
-            self.reset()
-            self.cooldown_until = now + GESTURE_COOLDOWN_SEC
-            return True
-        return False
-
-    def track_side(self, palm):
-        """Start the wave over if the hand has turned around for WAVE_TURN_FRAMES frames."""
-        if palm is None:
-            return 
-        if self.side is None or palm == self.side:
-            self.side = palm
-            self.other_side_frames = 0
-            return
-        self.other_side_frames += 1
-        if self.other_side_frames >= WAVE_TURN_FRAMES:
-            self.reset()
-            self.side = palm
-
-
 class FlickDetector:
     """Fires when the hand bends at the wrist and back FLICK_MIN_SWINGS times, with the fingers pointing the chosen way (up or down) for most of the window"""
 
-    def __init__(self, fingers_down):
+    def __init__(self, fingers_down, min_swings=FLICK_MIN_SWINGS, min_bend=FLICK_MIN_BEND):
         self.fingers_down = fingers_down  # True for GO_AWAY, False for COME
+        self.min_swings, self.min_bend = min_swings, min_bend
         self.history = deque()     # (time, finger reach, palm x, fingers point down) for the last FLICK_WINDOW_SEC
         self.cooldown_until = 0.0  # no new gesture can fire before this time
 
@@ -261,16 +207,16 @@ class FlickDetector:
         while self.history and now - self.history[0][0] > FLICK_WINDOW_SEC:
             self.history.popleft()  # forget values older than the window
 
-        if points is None or len(self.history) < 2:
+        if points is None or len(self.history) < FLICK_MIN_FRAMES:
             return False
         xs = [x for _, _, x, _ in self.history]
         if max(xs) - min(xs) > FLICK_MAX_DRIFT * palm_width(points):
-            return False  # the palm slid sideways: that's a wave or a passing hand, not a flick
+            return False  # the palm slid sideways: that's a passing hand, not a flick
         right_way = sum(1 for *_, down in self.history if down == self.fingers_down)
         if right_way < FLICK_MIN_DIRECTION_SHARE * len(self.history):
             return False  # the fingers mostly point the other way: that's the other gesture
         reaches = [r for _, r, _, _ in self.history]
-        if count_swings(reaches, FLICK_MIN_BEND) >= FLICK_MIN_SWINGS:
+        if count_swings(reaches, self.min_bend) >= self.min_swings:
             self.history.clear()
             self.cooldown_until = now + GESTURE_COOLDOWN_SEC
             return True
@@ -284,7 +230,7 @@ class ComeDetector(FlickDetector):
 
 class GoAwayDetector(FlickDetector):
     def __init__(self):
-        super().__init__(fingers_down=True)
+        super().__init__(fingers_down=True, min_swings=GO_AWAY_MIN_SWINGS, min_bend=GO_AWAY_MIN_BEND)
 
 
 class HandTracker:
@@ -364,7 +310,7 @@ class GesturePerception:
     """The interface main.py uses.
 
         p = GesturePerception(source=0, show=True)
-        event = p.poll()   # "WAVE", "STOP", "COME", "GO_AWAY" or None, called once per loop
+        event = p.poll()   # "STOP", "COME", "GO_AWAY" or None, called once per loop
         key = p.last_key   # key pressed in the video window, e.g. "f", or None
         frame = p.last_frame  # newest camera frame, without drawings (for face tracking)
         hand = p.last_event_hand  # (x, y) in pixels of the hand that made the last gesture
@@ -380,13 +326,12 @@ class GesturePerception:
         self.last_event_hand = None  # where the hand that made the last gesture was (palm center, pixels)
         self.tracker = tracker or HandTracker(source, rotate)
         self.stop_detector = StopDetector()
-        self.wave_detector = WaveDetector()
         self.come_detector = ComeDetector()
         self.go_away_detector = GoAwayDetector()
         self.quiet_until = 0.0
 
     def poll(self):
-        """Read one frame and return "WAVE", "STOP", "COME", "GO_AWAY" or None."""
+        """Read one frame and return "STOP", "COME", "GO_AWAY" or None."""
         frame, hands, labels = self.tracker.read()
         self.last_key = None
         if frame is None:
@@ -401,17 +346,15 @@ class GesturePerception:
         palm = palm_faces_camera(points, label) if points else None
 
 
-        movers = (self.wave_detector, self.come_detector, self.go_away_detector)
+        movers = (self.come_detector, self.go_away_detector)
         if now < self.quiet_until:
             for detector in movers:
                 detector.reset()
 
         stop = self.stop_detector.update(points, now, palm)
-        wave = self.wave_detector.update(points, now, palm)
         come = self.come_detector.update(points, now)
         go_away = self.go_away_detector.update(points, now)
-        event = ("STOP" if stop else "WAVE" if wave else "COME" if come
-                 else "GO_AWAY" if go_away else None)
+        event = "STOP" if stop else "COME" if come else "GO_AWAY" if go_away else None
         if event:
             self.last_event, self.last_event_time = event, now
             # Same pixels as last_frame, so it can be matched to a face (who made the gesture?)

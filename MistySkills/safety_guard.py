@@ -6,17 +6,26 @@ import requests
 from mistyPy.EventFilters import EventFilters
 from mistyPy.Events import Events
 
-# --- Settings (tune on the robot) ---
-STOP_CM = 40            # stop if something is closer than this (front or back)
-CLEAR_CM = 60           # ...and only resume once it's farther than this (so it doesn't stutter at the edge)
+STOP_CM = 50            # stop if something is closer than this (front or back)
+PERSON_STOP_CM = 50     # stops at ... away from the person to interact
+CLEAR_CM = 70           # ...and only resume once it's farther than this (so it doesn't stutter at the edge)
 CLEAR_SEC = 1.0         # how long the way must stay clear before resuming
 MAX_PAUSE_SEC = 10.0    # give up a paused drive after this long
 STALE_SEC = 1.5         # a sensor with no reading for this long counts as blocked
 SENSOR_DEBOUNCE_MS = 50 # how often Misty sends each sensor's reading
 CHECK_SEC = 0.05        # how often the guard checks the sensors while driving
 MIN_DRIVE_MS = 100      # Misty refuses drive commands shorter than this
+# Speed limits for every drive, whoever asks for it (% of max)
+MAX_FORWARD_SPEED = 15
+MAX_REVERSE_SPEED = 10  # she can't see behind her (the back distance sensor is unreliable)
+MAX_TURN_SPEED = 30
+TURN_STOP_CM = 20       # turning on the spot: stop the turn if something in front gets this close
+IMU_DEBOUNCE_MS = 50
+HAZARD_PRINT_SEC = 5.0  # print Misty's hazard reports at most this often
+TURN_TOLERANCE_DEG = 5  # stop this short of the angle (she keeps turning a little after the stop)
+TURN_MIN_DEG_PER_SEC = 10  # a turn may take at most as long as turning this slowly would
 
-AVOID_CM = 80           # start steering away from things closer than this
+AVOID_CM = 90           # start steering away from things closer than this
 AVOID_MAX_TURN = 40     # strongest steering, as angular velocity (% of max). + = left
 AVOID_TARGET_MARGIN_CM = 30  # a reading this close to the target's distance is the target, not an obstacle
 AVOID_RESEND_DELTA = 8  # only re-send the drive when the steering changed at least this much...
@@ -31,14 +40,17 @@ _SENSOR_FILTERS = {
     "back": EventFilters.TimeOfFlightPosition.Back,
 }
 FAR_CM = 999.0          # what we store when a sensor sees nothing in range
-_NOTHING_IN_RANGE = {101, 102, 103, 104}  # status codes meaning "no target close enough to measure"
+_NO_VALID_READING = {101, 102, 103, 104}  # status codes meaning "no usable measurement"
+_OUT_OF_RANGE = 104         # nothing within range: the way really is clear, no need to keep anything
+HOLD_VALID_SEC = 2.0        # keep the last real reading this long when only unusable ones follow
 
 
 class Drive:
     """One drive command the guard is looking after."""
 
-    def __init__(self, linear, angular, time_ms, degree, arrive_cm, now, target_cm=None):
+    def __init__(self, linear, angular, time_ms, degree, arrive_cm, now, target_cm=None, steer=True):
         self.linear, self.angular, self.degree = linear, angular, degree
+        self.steer = steer          # may the guard steer around obstacles? (False = straight, just pause)
         self.arrive_cm = arrive_cm
         self.target_cm = target_cm  # how far away the person she's driving to is (not avoided)
         self.end = now + time_ms / 1000
@@ -50,6 +62,7 @@ class Drive:
         self.remaining_sec = 0.0   # time left when it was paused
         self.paused_at = 0.0
         self.clear_since = None    # while paused: when the way became clear
+        self.start_yaw = None      # heading when the turn started (if the IMU is working)
 
     @property
     def sensors(self):
@@ -69,24 +82,38 @@ class SafetyGuard:
         self.clock = clock
         self.lock = threading.RLock()
         self.distances = {}         # sensor -> (distance_cm, time of reading)
+        self.last_valid = {}        # sensor -> (distance_cm, time) of its last real (status 0) reading
         self.drive_cmd = None       # the Drive in progress, or None
         self.on_finish = None       # optional callback(reason) when a drive ends early (arrived, bump, gave up)
         self._warned_stale = False
         self._steering = 0          # last steering printed, so it's only printed when it starts/ends
+        self.yaw = None             # (heading in degrees, time) from the IMU, or None
+        self.rear_blocked = False   # a rear bump sensor was pressed: no backing up until she has moved away
+        self._hazard_printed, self._hazard_changes, self._hazard_seen = 0.0, 0, set()
+        self._hazards = None        # sensors Misty's hazard system last reported (for printing changes)
         self._running = False
         self._thread = None
 
 
     def start(self):
         """Subscribe to the distance and bump sensors and start watching."""
+        def distance_callback(name):
+            return lambda data: self.unpack_distance_message(name, data)
+
         for name, condition in _SENSOR_FILTERS.items():
             self.misty.register_event(
                 event_type=Events.TimeOfFlight, event_name=f"Guard_{name}", condition=[condition],
                 debounce=SENSOR_DEBOUNCE_MS, keep_alive=True,
-                callback_function=lambda data, name=name: self.unpack_distance_message(name, data))
+                callback_function=distance_callback(name))
         self.misty.register_event(
             event_type=Events.BumpSensor, event_name="Guard_bump", debounce=0, keep_alive=True,
-            callback_function=self.unpack_bump_message)
+            callback_function=lambda data: self.unpack_bump_message(data))
+        self.misty.register_event(
+            event_type=Events.HazardNotification, event_name="Guard_hazard", debounce=0, keep_alive=True,
+            callback_function=lambda data: self.unpack_hazard_message(data))
+        self.misty.register_event(
+            event_type=Events.IMU, event_name="Guard_imu", debounce=IMU_DEBOUNCE_MS, keep_alive=True,
+            callback_function=lambda data: self.unpack_imu_message(data))
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -96,13 +123,59 @@ class SafetyGuard:
         if self._thread:
             self._thread.join(timeout=1.0)
         self.cancel("shutting down")
-        for name in list(_SENSOR_FILTERS) + ["bump"]:
+        for name in list(_SENSOR_FILTERS) + ["bump", "imu", "hazard"]:
             try:
                 self.misty.unregister_event(f"Guard_{name}")
             except Exception:
                 pass  # already gone; nothing to clean up
 
     
+
+    def unpack_hazard_message(self, data):
+        message = data.get("message", {})
+        if not isinstance(message, dict):
+            return
+        names = sorted(
+            str(item.get("sensorName", "?"))
+            for key, items in message.items() if isinstance(items, list)
+            for item in items if isinstance(item, dict) and item.get("inHazard"))
+        with self.lock:
+            now = self.clock()
+            if names:
+                self._hazard_seen.update(names)
+            if names == self._hazards:
+                return
+            self._hazards = names
+            self._hazard_changes += 1
+            if now - self._hazard_printed < HAZARD_PRINT_SEC:
+                return  # it flickers: summarize at most every HAZARD_PRINT_SEC instead of every change
+            flicker = (f", changed {self._hazard_changes} times in the last {now - self._hazard_printed:.0f} s"
+                       if self._hazard_changes > 2 and self._hazard_printed else "")
+            seen = ", ".join(sorted(self._hazard_seen)) or "all clear"
+            print(f"  Misty's hazard system: {seen}{flicker}"
+                  + (" (her firmware won't drive toward these)" if self._hazard_seen else ""))
+            self._hazard_printed, self._hazard_changes, self._hazard_seen = now, 0, set(names)
+
+    def unpack_imu_message(self, data):
+        """Called by Misty for each IMU reading: keep her heading."""
+        message = data.get("message", {})
+        if isinstance(message, dict) and message.get("yaw") is not None:
+            with self.lock:
+                self.yaw = (float(message["yaw"]), self.clock())
+
+    def heading(self):
+        """Misty's heading in degrees, or None if the IMU hasn't reported recently."""
+        with self.lock:
+            if self.yaw is None or self.clock() - self.yaw[1] > STALE_SEC:
+                return None
+            return self.yaw[0]
+
+    def turned_deg(self, d):
+        """How far she has turned since drive d started (0-180, either way), or None."""
+        yaw = self.heading()
+        if yaw is None or d.start_yaw is None:
+            return None
+        return abs((yaw - d.start_yaw + 180) % 360 - 180)
 
     def unpack_distance_message(self, name, data):
         """Called by Misty for each distance reading: take out the distance and status."""
@@ -112,14 +185,20 @@ class SafetyGuard:
 
     def update_distance(self, name, meters, status):
         """take distance reading from Misty and store it, or ignore it if it's stale or unreliable"""
-        if status == 0 and meters is not None:
-            cm = meters * 100
-        elif status in _NOTHING_IN_RANGE:
-            cm = FAR_CM
-        else:
-            return  # unreliable reading: keep the last one (it goes stale if this continues)
         with self.lock:
-            self.distances[name] = (cm, self.clock())
+            now = self.clock()
+            if status == 0 and meters is not None:
+                cm = meters * 100
+                self.last_valid[name] = (cm, now)
+            elif status == _OUT_OF_RANGE:
+                cm = FAR_CM
+                self.last_valid.pop(name, None)
+            elif status in _NO_VALID_READING:
+                valid = self.last_valid.get(name)
+                cm = valid[0] if valid and now - valid[1] < HOLD_VALID_SEC else FAR_CM
+            else:
+                return  # unknown status: keep the last reading (it goes stale if this continues)
+            self.distances[name] = (cm, now)
 
     def unpack_bump_message(self, data):
         """Called by Misty for each bump event: react only when a bump sensor is pressed."""
@@ -130,8 +209,21 @@ class SafetyGuard:
     def bumped(self, sensor_name="bump sensor"):
         """A bump sensor was pressed: stop and cancel the drive, don't resume (also used by tests)."""
         with self.lock:
+            if "rear" in sensor_name.lower() or "back" in sensor_name.lower():
+                self.rear_blocked = True  # no backing up until she has moved away (see rear_bumped)
             if self.drive_cmd and self.drive_cmd.state != "done":
                 self._finish(f"bumped into something ({sensor_name})", stop=True)
+
+    def rear_bumped(self):
+        """True if she bumped into something behind her -> she must not back up into it again"""
+        with self.lock:
+            return self.rear_blocked
+
+    def _moved_away(self, d):
+        """Drive d finished normally: if it took her forward or turned her, what she bumped
+        into behind her is no longer right behind her, so backing up is allowed again."""
+        if self.rear_blocked and d.sent and (d.linear > 0 or (d.linear == 0 and d.angular != 0)):
+            self.rear_blocked = False
 
     def nearest_cm(self, sensors):
         """Closest reading among these sensors, or None if any of them has gone quiet."""
@@ -146,10 +238,17 @@ class SafetyGuard:
         with self.lock:
             return self.nearest_cm(FRONT_SENSORS)
 
+    def sensor_cm(self, name):
+        """One sensor's reading in cm (FAR_CM if nothing), or None if there's no recent data."""
+        with self.lock:
+            return self.nearest_cm((name,))
+
     def blocked(self, sensors, limit_cm):
         #check if there is an obstacle in front of Misty, if there is, return True, else return False
         if not sensors:
             return False
+        if sensors == BACK_SENSORS and self.rear_bumped():
+            return True  # she just bumped into something behind her
         cm = self.nearest_cm(sensors)
         if cm is None:
             if not self._warned_stale:
@@ -165,7 +264,7 @@ class SafetyGuard:
         positive - left
         negative - right"""
         
-        if d.linear <= 0 or d.degree is not None or d.arrive_cm is not None:
+        if not d.steer or d.linear <= 0 or d.degree is not None or d.arrive_cm is not None:
             return 0  # only for driving forward; COME with no face drives straight at what's ahead
         now = self.clock()
         cm, push = {}, {}
@@ -187,21 +286,18 @@ class SafetyGuard:
 
     # --- Driving ---
 
-    def drive(self, linear, angular, time_ms, degree=None, arrive_cm=None, target_cm=None):
-        """Drive like misty.drive_time(), but steered around obstacles and paused while
-        something is too close in the way.
-
-        arrive_cm: when driving forward, end the drive (as "arrived") once something is
-        this close in front, rather than pausing for it. Used by COME with no face to follow.
-        target_cm: how far away the person she's driving to is, so she doesn't steer away from them.
-        """
+    def drive(self, linear, angular, time_ms, degree=None, arrive_cm=None, target_cm=None, steer=True):
+        linear = max(-MAX_REVERSE_SPEED, min(MAX_FORWARD_SPEED, linear))
+        angular = max(-MAX_TURN_SPEED, min(MAX_TURN_SPEED, angular))
         with self.lock:
             now = self.clock()
             old = self.drive_cmd
-            new = Drive(linear, angular, time_ms, degree, arrive_cm, now, target_cm)
+            if degree is not None and self.heading() is not None:
+                # The IMU will end the turn: allow enough time for even a slow turn to get there
+                time_ms = max(time_ms, abs(degree) / TURN_MIN_DEG_PER_SEC * 1000)
+            new = Drive(linear, angular, time_ms, degree, arrive_cm, now, target_cm, steer)
             if old and old.state == "paused" and new.sensors and new.sensors == old.sensors:
-                # Still blocked the same way: stay paused rather than starting the wait over.
-                # (Face following sends a new drive several times a second.)
+                # Still blocked -> pause
                 new.state, new.paused_at, new.clear_since = "paused", old.paused_at, old.clear_since
                 new.remaining_sec = time_ms / 1000
             was_moving = old is not None and old.state == "running" and old.sent
@@ -238,15 +334,31 @@ class SafetyGuard:
         now = self.clock()
 
         if d.state == "running":
+            if d.degree is not None and d.sent:
+                turned = self.turned_deg(d)
+                if turned is not None and turned >= min(abs(d.degree), 180) - TURN_TOLERANCE_DEG:
+                    self._finish(f"turned {turned:.0f} degrees", stop=True)
+                    self._moved_away(d)
+                    return
             if d.sent and now >= d.end:
                 d.state = "done"  # Misty finished the drive by herself
+                self._moved_away(d)
+                if d.degree is not None:
+                    turned = self.turned_deg(d)
+                    print(f"  Safety: turn ended after turning {'?' if turned is None else f'{turned:.0f}'}"
+                          f" of {abs(d.degree)} degrees")
                 return
             if d.arrive_cm is not None and d.linear > 0:
                 cm = self.nearest_cm(FRONT_SENSORS)
                 if cm is not None and cm <= d.arrive_cm:
                     self._finish(f"arrived ({cm:.0f} cm away)", stop=d.sent)
                     return
-            if self.blocked(d.sensors, STOP_CM):
+            if d.linear == 0 and d.angular != 0:
+                cm = self.nearest_cm(FRONT_SENSORS)
+                if cm is not None and cm < TURN_STOP_CM:
+                    self._finish(f"stopped turning, something {cm:.0f} cm in front", stop=d.sent)
+                    return
+            if self.blocked(d.sensors, PERSON_STOP_CM if d.target_cm is not None else STOP_CM):
                 if d.sent:
                     self._send_stop()
                 d.state, d.sent = "paused", False
@@ -284,14 +396,17 @@ class SafetyGuard:
         elif not steer and self._steering:
             print("  Safety: way ahead is clear again")
         self._steering = steer
-        return max(-100, min(100, d.angular + steer))
+        return max(-MAX_TURN_SPEED, min(MAX_TURN_SPEED, d.angular + steer))
 
     def _send_drive(self, d, seconds, angular=None):
         angular = d.angular if angular is None else angular
         time_ms = max(MIN_DRIVE_MS, round(seconds * 1000))
         kwargs = dict(linearVelocity=d.linear, angularVelocity=angular, timeMs=time_ms)
         if d.degree is not None:
-            kwargs["degree"] = d.degree
+            if d.start_yaw is None:
+                d.start_yaw = self.heading()
+            if d.start_yaw is None:
+                kwargs["degree"] = d.degree  # no IMU: leave the angle to Misty
         self.misty.drive_time(**kwargs)
         d.sent, d.sent_angular, d.sent_at = True, angular, self.clock()
 
@@ -308,6 +423,8 @@ class SafetyGuard:
             self.on_finish(reason)
 
     def _describe(self, d):
+        if d.linear < 0 and self.rear_bumped():
+            return "she just bumped into something behind her"
         cm = self.nearest_cm(d.sensors)
         side = "ahead" if d.linear > 0 else "behind"
         if cm is None:

@@ -8,6 +8,7 @@ from native_speaker import speak_native
 from speech_listener import listen
 from ai_responder import get_response
 from wake_word import wait_for_question, extract_question
+from voice_commands import detect_command
 
 
 # Use Misty's speakers when connected, otherwise use the Mac
@@ -39,7 +40,12 @@ def is_goodbye(text):
 
 
 # Keep the conversation going without requiring the wake word again
-def run_conversation(misty, ip=None, use_misty_mic=False):
+def run_conversation(
+    misty,
+    ip=None,
+    use_misty_mic=False,
+    on_command=None
+):
     # A fresh history is created for each conversation
     history = []
 
@@ -56,6 +62,19 @@ def run_conversation(misty, ip=None, use_misty_mic=False):
 
         if extracted is not None:
             question = extracted
+            
+        # Check for voice-controlled actions
+        command = detect_command(question)
+
+        if command == "GO_AWAY":
+            print("Voice command detected: GO_AWAY")
+
+            if on_command is not None:
+                on_command(command)
+            else:
+                speak("Okay, I'll leave you alone.", misty, ip)
+
+            break
 
         # Check if the user wants to end the conversation
         if is_goodbye(question):

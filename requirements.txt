@@ -13,5 +13,6 @@ websocket-client==0.57.0  # the SDK requires 0.57.0 or older
 google-genai
 python-dotenv
 faster-whisper
+av<19  # faster-whisper 1.2.1 breaks with av 19
 sounddevice
 scipy

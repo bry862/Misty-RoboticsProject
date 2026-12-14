@@ -28,15 +28,13 @@ def is_goodbye(text):
     normalized = re.sub(r"[^a-z ]", " ", text.lower())
     normalized = " ".join(normalized.split())
 
-    return normalized in {
-        "goodbye",
-        "goodbye misty",
-        "bye",
-        "bye misty",
-        "good bye misty",
-        "stop listening",
-        "stop listening misty"
-    }
+    # A short sentence with a goodbye in it, so "Okay, bye Misty" or "Goodbye. Goodbye." count
+    words = normalized.split()
+    return len(words) <= 5 and (
+        any(word in ("bye", "goodbye") for word in words)
+        or "good bye" in normalized
+        or "stop listening" in normalized
+    )
 
 
 # Keep the conversation going without requiring the wake word again
@@ -44,18 +42,29 @@ def run_conversation(
     misty,
     ip=None,
     use_misty_mic=False,
-    on_command=None
+    on_command=None,
+    on_start=None
 ):
     # A fresh history is created for each conversation
     history = []
+
+    # on_start is called once Misty has been woken up, before she says anything
+    def woken():
+        if on_start is not None:
+            on_start()
+
+    def acknowledge():
+        woken()
+        speak("Yes?", misty, ip)
 
     # Select the microphone for initial activation
     if use_misty_mic:
         question = listen_native(ip, wake_word=True)
     else:
-        question = wait_for_question(
-            on_wake=lambda: speak("Yes?", misty, ip)
-        )
+        question = wait_for_question(on_wake=acknowledge)
+
+    if question:
+        woken()
 
     while question:
         extracted = extract_question(question)

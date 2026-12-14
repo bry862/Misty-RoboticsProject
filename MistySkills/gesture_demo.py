@@ -771,8 +771,11 @@ class PetReactions:
         self.busy = threading.Lock()      # held while a reaction is being picked and played
         self.on_reaction = None           # optional function() called when a reaction starts (pauses navigation)
         self.reset_timer = None           # pending return to the default look after a reaction
+        self.talking = threading.Event()  # set during a voice conversation
 
     def handle_touch(self, location):
+        if self.talking.is_set():
+            return  # don't talk over a conversation
         # A reply from Gemini takes a while: ignore touches that arrive in the meantime
         if not self.busy.acquire(blocking=False):
             return
@@ -871,7 +874,10 @@ def main():
         action="store_true",
         help="Enable the AI voice assistant"
     )
+    parser.add_argument("--misty-mic", action="store_true", help="with --voice, listen through Misty's microphones")
     args = parser.parse_args()
+    if args.misty_mic and (not args.voice or args.no_robot):
+        parser.error("--misty-mic needs --voice and the robot")
     if not args.no_robot and not args.ip:
         parser.error("--ip is required unless you use --no-robot")
     if args.no_robot and not args.webcam:
@@ -930,20 +936,42 @@ def main():
         sys.path.insert(0, str(SKILLS_DIR / "VoiceAssistant"))
         from main import run_conversation
 
+        if args.misty_mic:
+            # Her wake word feature gets no audio while she streams video, so listen to the stream
+            import speech_listener
+            from stream_mic import StreamMic
+            mic = StreamMic(source if not args.webcam else start_video_stream(misty))
+
+
+            def open_misty_mic(block_size):
+                try:
+                    misty.change_led(red=0, green=0, blue=255)  # blue: her mic is being listened to
+                except requests.RequestException:
+                    pass  # the light is only a hint, keep listening
+                return mic
+
+            speech_listener.open_microphone = open_misty_mic
+            print("Voice input: MISTY'S microphone (from her video stream)")
+        else:
+            print("Voice input: THIS COMPUTER'S microphone (add --misty-mic to use Misty's)")
+
         def voice_loop():
             while not voice_stop.is_set():
                 try:
                     run_conversation(
                         misty,
                         ip=args.ip,
-                        use_misty_mic=False,
-                        on_command=voice_events.put
+                        use_misty_mic=False,  # --misty-mic is handled above
+                        on_command=voice_events.put,
+                        on_start=pet.talking.set
                     )
+                    pet.talking.clear()
 
                     if voice_stop.wait(GO_AWAY_TIME_MS / 1000):
                         break
 
                 except Exception as error:
+                    pet.talking.clear()
                     print(f"Voice assistant error: {error}")
                     voice_stop.wait(1)
 
@@ -956,6 +984,7 @@ def main():
     try:
         last_frame, frame_seen_at, warned_no_video = None, time.monotonic(), False
         video_lost = False
+        was_talking = False
         while perception.last_key != "q":
             event = perception.poll()
             from_voice = False
@@ -967,6 +996,23 @@ def main():
                     print(f"Voice event: {event}")
                 except queue.Empty:
                     pass
+
+            # During a conversation she stays put, so she can be heard and isn't driving off
+            talking = pet.talking.is_set()
+            if talking:
+                if not was_talking:
+                    if follower:
+                        follower.pause(0.1)  # ends an approach in progress
+                    cancel_turn()
+                    if guard:
+                        guard.cancel()       # and stops whatever she was driving
+                if follower:
+                    follower.hold_body(1.0)  # both renewed every frame until the conversation ends
+                if navigator:
+                    navigator.hold(1.0)
+                if idle:
+                    idle.notify_activity(1.0)
+            was_talking = talking
 
             if idle and not (navigator and navigator.enabled) and not (follower and follower.sees_face()):
                 try:
@@ -997,7 +1043,7 @@ def main():
             if follower and follower.follow_finished:
                 follower.follow_finished = False
                 # Following for COME (not the navigator's own approach) reached the person: ask what they want
-                if in_progress.move == "COME" and time.monotonic() < in_progress.until and \
+                if not talking and in_progress.move == "COME" and time.monotonic() < in_progress.until and \
                         follower.last_follow_reason.startswith("reached"):
                     check(misty.speak(text=random.choice(COME_ARRIVE_LINES)))
                 in_progress.end("COME", time.monotonic())  # she reached you early
@@ -1013,6 +1059,9 @@ def main():
                     follower.pause(0.1)  # ends an approach in progress
                     guard.cancel()       # and stops whatever she was driving
             if not event:
+                continue
+            if talking and event != "STOP" and not from_voice:
+                print(f"{event} ignored: Misty is in a conversation")
                 continue
             if (event == "GO_AWAY" and not from_voice and follower and follower.gesturer() is None
                     and not (follower.engaged
@@ -1049,10 +1098,12 @@ def main():
         cancel_turn()
         if misty:
             try:
+                if args.misty_mic:
+                    misty.change_led(red=0, green=0, blue=0)
                 guard.close()  # cancels any drive, paused or not, and stops Misty
                 misty.unregister_event("PetTouch")
                 misty.stop()  # never leave Misty driving
-                if not args.webcam:
+                if not args.webcam or args.misty_mic:
                     stop_video_stream(misty)
             except requests.RequestException:
                 pass

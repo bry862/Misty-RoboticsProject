@@ -1,3 +1,4 @@
+import re
 import sounddevice as sd
 import numpy as np
 from scipy.io.wavfile import write
@@ -24,6 +25,16 @@ model = WhisperModel(
 )
 
 
+def open_microphone(block_size):
+    """This computer's microphone. The demo replaces this to listen through Misty."""
+    return sd.InputStream(
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="float32",
+        blocksize=block_size
+    )
+
+
 def record_audio(filename, timeout=None):
     block_size = int(SAMPLE_RATE * BLOCK_DURATION)
 
@@ -40,12 +51,7 @@ def record_audio(filename, timeout=None):
 
     print("Listening...", flush=True)
 
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE,
-        channels=1,
-        dtype="float32",
-        blocksize=block_size
-    ) as stream:
+    with open_microphone(block_size) as stream:
 
         # Optional limit on waiting for speech to begin
         waiting_since = time.monotonic()
@@ -107,20 +113,39 @@ def record_audio(filename, timeout=None):
     return True
 
 
+# Given to Whisper as a hint. On noise it sometimes "hears" the hint itself
+WHISPER_HINT = "Misty is a friendly companion robot."
+
+
+def clean_transcript(text):
+    """Drop what Whisper tends to make up from noise: the hint, and a sentence said over and over."""
+    sentences = []
+    for sentence in re.findall(r"[^.!?]+[.!?]*", text):
+        sentence = sentence.strip()
+        key = sentence.lower().strip(" .!?")
+        if not key or key == WHISPER_HINT.lower().strip("."):
+            continue
+        if sentences and key == sentences[-1].lower().strip(" .!?"):
+            continue
+        sentences.append(sentence)
+    return " ".join(sentences)
+
+
 # Convert recorded speech into text using Whisper
 def transcribe_audio(filename):
     segments, info = model.transcribe(
         str(filename),
         language="en",
         vad_filter=True,
-        initial_prompt="Misty is a friendly companion robot."
+        initial_prompt=WHISPER_HINT,
+        condition_on_previous_text=False  # makes it less likely to loop on noise
     )
 
     text = " ".join(
         segment.text for segment in segments
     )
 
-    return text.strip()
+    return clean_transcript(text)
 
 
 def listen(timeout=None):

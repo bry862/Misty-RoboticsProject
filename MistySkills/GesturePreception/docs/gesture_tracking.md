@@ -23,7 +23,7 @@ To run:
 source .venv/bin/activate
 python gesture_demo.py --ip <misty-ip>
 
-python3 gesture_demo.py --ip 192.168.1.5 --navigate
+python3 gesture_demo.py --ip <misty-ip> --navigate
 
 ## Gestures
 STOP, COME, GO_AWAY (WAVE was removed: greeting happens when she reaches someone)
@@ -31,8 +31,8 @@ STOP, COME, GO_AWAY (WAVE was removed: greeting happens when she reaches someone
 #### COME
 Misty sees person:
 1. drives toward that person (slows down when getting close), straight at them (no steering around their legs)
-2. Stops ~50 cm away: distance sensors see them at 55 cm (PERSON_ARRIVE_CM, she rolls a bit after),
-   or face is 50 cm away by face size (SAFE_DISTANCE_CM, works for people sitting)
+2. Stops ~45 cm away, close enough to pet her: distance sensors see them at 45 cm (PERSON_ARRIVE_CM),
+   or face is 40 cm away by face size (SAFE_DISTANCE_CM, works for people sitting)
 3. If Misty losses the face it stops
 4. Gives up after 20 s (FOLLOW_MAX_SEC)
 
@@ -76,7 +76,7 @@ Misty doesn't turn the angle she's asked -> the guard watches the heading (IMU) 
 
 #### Pause
 Something closer than 50 cm (STOP_CM) -> stop and pause, remember the time left
-- driving to a person -> 50 cm (PERSON_STOP_CM)
+- driving to a person -> 40 cm (PERSON_STOP_CM), so she can get close enough to be petted
 - Farther than 70 cm (CLEAR_CM) for 1 s -> continue the rest of the drive
 - Blocked for 10 s (MAX_PAUSE_SEC) -> give up on that drive
 - gap between 50 and 70 so she doesn't stop-go-stop-go when someone stands at the edge
@@ -124,11 +124,13 @@ Obstacle (something closer than 70 cm in front, OBSTACLE_TURN_CM):
         stop -> back up 3 s -> look around -> turn 60 degrees to the side with more room -> drive on
         - side is picked right away, while the sensors still see it (up close they lose it)
         - still in the way after the turn -> turn again the same way
+        - another obstacle within 20 s (SAME_SIDE_SEC) -> same way again (no left-right-left-right in a corner)
+        - 6 turns in a row (full circle) without driving freely -> stuck, navigation turns off (MAX_TURNS_IN_A_ROW)
         - bumped something behind -> skip the back up
 
 APPROACH: new person detected (not in people_processed) AND looking at Misty for 1 s
           -> pick the closest one (biggest face)
-          -> move toward this person and stop ~50 cm away
+          -> move toward this person and stop ~45 cm away
           reached -> save to memory as "talked" -> ENGAGE
           lost the face / blocked / stopped looking at her -> back to SEARCH
 
@@ -144,6 +146,8 @@ Looking = face turned toward Misty's camera: head pose (yaw and pitch) under 25 
 ENGAGE: wait up to 4 s for face recognition (GREET_WAIT_SEC), so the hello counts for the right person
         -> first time: "Hi! I'm Misty! How are you doing today?", after that: "Did you miss me?"
         -> wait 10 s (ENGAGE_SEC)
+           - a pat -> 10 s more after it (she stays with them)
+           - they keep looking at her -> she stays (at most 60 s in total, ENGAGE_MAX_SEC)
         -> No gesture or petting -> turn away (120 degrees) and search for another person
 
 ANY gesture (stop, go_away, come) override it
@@ -158,8 +162,8 @@ Stuck when turning away from someone (something very close in front and she can'
 
 #### Memory (people_memory.py)
 people_processed = {person_id: ("talked" or "sent away", time)}
-- "talked" -> skip this person for 15 min
-- "sent away" -> skip this person for 30 min
+- "talked" -> skip this person for 15 min, unless they keep looking at her for 3 s (LOOK_AGAIN_SEC): then she comes back ("Did you miss me?")
+- "sent away" -> skip this person for 30 min, unless they keep looking at her for 5 s (LOOK_AFTER_GO_AWAY_SEC): they changed their mind
 - in memory only, nothing saved to a file (gone when the program stops)
 - unknown face (no ID) -> can't be saved -> after visiting one, ignore unknown faces for 60 s (skip_unknown_for)
 

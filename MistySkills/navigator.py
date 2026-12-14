@@ -13,7 +13,7 @@
 
 Gestures override it:
 STOP stops all of it for STOP_PAUSE_SEC,
-GO_AWAY makes her search for someone else, TWIRL pauses it for the spin, COME is handled
+GO_AWAY makes her search for someone else, COME is handled
 by FaceFollower and ends like an approach. All driving goes through the SafetyGuard.
 """
 
@@ -29,17 +29,22 @@ OBSTACLE_TURN_DEG = 60     # how far to turn away from an obstacle
 SEARCH_TURN_SPEED = 30     # angular velocity while turning (% of max; 20 doesn't move her)
 SEARCH_TURN_MS = 3000      # time allowed for one turn
 LOOK_SEC = 1.0             # after stopping, wait this long before looking around (video catches up)
-ENGAGE_SEC = 10.0          # how long she stays with someone if they don't do anything
+ENGAGE_SEC = 10.0          # how long she stays with someone if they don't do anything (restarts on a gesture or pat)
+LOOK_STAY_SEC = 3.0        # while they keep looking at her, she stays at least this much longer...
+ENGAGE_MAX_SEC = 60.0      # ...but looking alone keeps her at most this long in total
 LEAVE_TURN_DEG = 120       # turn away this far before searching again
 STOP_PAUSE_SEC = 15.0      # after a STOP gesture, no autonomous movement for this long
 SKIP_UNKNOWN_SEC = 60.0    # after approaching someone she couldn't recognize, ignore unrecognized faces this long
 STEP_SEC = 0.2             # how often the navigator makes a decision
 GREET_WAIT_SEC = 4.0       # after reaching someone, wait up to this long for face recognition before saying hi
 MIN_FACE_CONFIDENCE = 0.7       # only approach faces the detector is this sure of (det_score, 0-1)
+FOLLOW_MIN_FACE_CONFIDENCE = 0.5  # ...but once driving to them, keep following down to this
 TURN_CLEAR_CM = 30         # before turning on the spot, back up only if something in front is closer than this
 BACKUP_SPEED = 10          # backing-up speed (% of max): slow, she can't see behind her (6 didn't move her)
 BACKUP_MS = 3000           # each back-up lasts this long
 MAX_BACKUPS = 4            # back up at most this many times in a row, then turn anyway...
+SAME_SIDE_SEC = 20.0       # another obstacle this soon after turning away from one: turn the same way again
+MAX_TURNS_IN_A_ROW = 6     # turns away from obstacles (60 degrees each = full circle) without getting anywhere: stuck
 TURN_STUCK_CM = 25         # ...unless something is still this close: then she's stuck, and navigation stops
 SCAN_POSITIONS = ((0, -25), (35, -25), (35, -10), (0, -10), (-35, -10), (-35, -25)) #heads positions in (yawn, degree)
 SCAN_DWELL_SEC = 1.5       # how long she looks in each direction
@@ -48,8 +53,10 @@ DRIVE_HEAD = (0, -20)      # where the head looks (and stays) while she drives: 
 LOOK_MAX_YAW_DEG = 25      # face turned left/right less than this = looking at Misty
 LOOK_MAX_PITCH_DEG = 25    # face tilted up/down less than this = looking at Misty
 LOOK_MAX_NOSE_OFFSET = 0.25  # backup if there's no head pose: nose this far off the eyes' middle (in eye distances)
-LOOK_HOLD_SEC = 1.0        # must look at her this long first (a glance while walking past doesn't count)
+LOOK_HOLD_SEC = 0.7        # must look at her this long first (a glance while walking past doesn't count)
 LOOK_LOST_SEC = 2.0        # still counts as interested if they looked away for less than this
+LOOK_AGAIN_SEC = 3.0       # someone she already talked with: come back if they keep looking at her this long
+LOOK_AFTER_GO_AWAY_SEC = 5.0  # someone who sent her away: come back only if they keep looking this long
 
 
 def face_center(face):
@@ -117,6 +124,7 @@ class AttentionTracker:
                 if looking:
                     w["last"] = now
                 w["id"], w["center"], w["size"] = getattr(face, "person_id", None), face_center(face), width_of_face(face)
+                face.looking_sec = now - w["since"]  # how long they've been looking at her (see Navigator.pick)
                 kept.append(w)
                 if now - w["since"] >= LOOK_HOLD_SEC:
                     result.append(face)
@@ -140,6 +148,8 @@ class Navigator:
         self.turn_dir = 0            # turning away from an obstacle: +1 left, -1 right (0 = not turning)
         self.backups = 0             # back-ups in a row to make room for a turn
         self.avoid = None            # getting around an obstacle: "backup", "backing", "look", "turn", "turning"
+        self.turns_in_a_row = 0      # turns away from obstacles since she last drove somewhere freely
+        self.last_turn_dir, self.last_turn_at = 0, -1e9  # the last turn away from an obstacle, and when
         self.looking = True          # searching: standing still and looking around
         self.scan_index = -1         # where in SCAN_POSITIONS the head is looking
         self.next_scan = 0.0         # when the head looks in the next direction
@@ -149,6 +159,7 @@ class Navigator:
         self.approach_person = None     # ID of who she set out to approach (None if unrecognized)
         self.approach_called = False    # approaching because of COME? (then FaceFollower already spoke)
         self.greet_until = 0.0          # reached someone: say hi once recognized, or at this time at the latest
+        self.engaged_at = 0.0           # when she reached the person she's with
         self.attention = AttentionTracker(clock)  # who is looking at her (only they get approached)
         self._running = False
         self._thread = None
@@ -158,8 +169,10 @@ class Navigator:
         self.enabled = enabled
         self.state, self.turn_dir, self.moving = "search", 0, False
         self.last_move, self.backups, self.avoid = None, 0, None
+        self.turns_in_a_row = 0
         self.start_looking(self.clock())
         self.follower.face_body = not enabled  # searching does its own turning (see set_state)
+        self.follower.set_engaged(False)
         print(f"Navigation {'on' if enabled else 'off'}")
 
     def hold(self, seconds):
@@ -181,9 +194,16 @@ class Navigator:
         elif gesture == "COME":
             self.hold(reaction_sec)
             self.set_state("search")
-        elif gesture == "TWIRL":
-            self.hold(reaction_sec)  # she's spinning: no autonomous moves until it's done
-            self.set_state("search")
+
+    def interacted(self, busy_sec=0.0):
+        """The person she's with did something (a pat): stay another ENGAGE_SEC after it."""
+        if self.state == "engage":
+            self.wait_for_gesture = max(self.wait_for_gesture, self.clock() + busy_sec + ENGAGE_SEC)
+
+    def on_pet(self, busy_sec):
+        """A pet reaction started: no autonomous moves while it plays, and stay with them after it."""
+        self.hold(busy_sec)
+        self.interacted(busy_sec)
 
     def start(self):
         self._running = True
@@ -204,15 +224,33 @@ class Navigator:
                 print(f"  Misty didn't respond: {error}")
 
 
-    def pick(self, faces):
+    def pick(self, faces, min_confidence=MIN_FACE_CONFIDENCE):
         """The person to approach: the closest one who is looking at her and she hasn't
         talked with, or None. (Also used while approaching: if they stop looking, she stops.)"""
         # Unsure detections are often not faces at all (a picture, a pattern): don't drive to them
-        faces = [f for f in faces if getattr(f, "det_score", 1.0) >= MIN_FACE_CONFIDENCE]
+        faces = [f for f in faces if getattr(f, "det_score", 1.0) >= min_confidence]
         faces = self.attention.interested(faces)  # only people looking at her (respecting attention)
         if self.clock() < self.skip_unknown_for:
             faces = [f for f in faces if getattr(f, "person_id", None) is not None]
-        return self.memory.closest_new_person(faces)
+        return max((f for f in faces if self.wants_her(f)), key=width_of_face, default=None)
+
+    def keep_following(self, faces):
+        """While driving to someone: the same choice as pick, but less strict about how sure the
+        detector is. Their face is often detected at 0.5-0.7 while she moves, and dropping it made her
+        give up ("lost sight of your face") on most approaches."""
+        return self.pick(faces, FOLLOW_MIN_FACE_CONFIDENCE)
+
+    def wants_her(self, face):
+        """Someone she hasn't talked with yet, or someone she has already been with who keeps looking
+        at her (they may still want her, even after sending her away: they changed their mind)."""
+        person = getattr(face, "person_id", None)
+        last = self.memory.last_interaction(person)
+        if last is None:
+            return True
+        looking = getattr(face, "looking_sec", 0.0)
+        if last == "sent away":
+            return looking >= LOOK_AFTER_GO_AWAY_SEC
+        return looking >= LOOK_AGAIN_SEC
 
     def step(self):
         """Make one decision (the thread calls this every STEP_SEC)."""
@@ -224,6 +262,10 @@ class Navigator:
         elif self.state == "engage":
             if self.greet_until:
                 self.step_greet(now)
+            if (now - self.engaged_at < ENGAGE_MAX_SEC
+                    and self.attention.interested(self.follower.recent_faces())):
+                # Someone is still looking at her: they may still want her, stay a bit longer
+                self.wait_for_gesture = max(self.wait_for_gesture, now + LOOK_STAY_SEC)
             if now >= self.wait_for_gesture and not self.guard.driving():
                 if self.room_to_turn():
                     print("Navigation: nothing happened for a while, looking for someone else")
@@ -256,7 +298,7 @@ class Navigator:
                 self.greet_until = now + GREET_WAIT_SEC
             # (after COME, FaceFollower already asked "What is it?": no second greeting)
             self.set_state("engage")
-            self.wait_for_gesture = now + ENGAGE_SEC
+            self.wait_for_gesture, self.engaged_at = now + ENGAGE_SEC, now
         else:
             self.set_state("search")
 
@@ -276,7 +318,7 @@ class Navigator:
             self.approach_person = person
             self.approach_called = False  # her own approach: she greets when she gets there
             print(f"Navigation: approaching {person or 'someone new'}")
-            self.follower.start_following(choose=self.pick)
+            self.follower.start_following(choose=self.keep_following)
             self.set_state("approach")
             return
         front = self.guard.front_cm()
@@ -288,12 +330,24 @@ class Navigator:
                 return  # still driving, backing up or turning
         if self.moving:
             self.moving = False
-            if self.avoid == "backing":
+            if self.avoid == "backing" and self.backups:
+                self.avoid = "turn"  # backed away after a blocked turn: try the turn again
+            elif self.avoid == "backing":
                 self.avoid = "look"  # backed away from it: now look around
                 self.start_looking(now)
+            elif self.avoid == "turning" and self.guard.last_end_reason.startswith("stopped turning"):
+                # Too close to turn (her front corners would hit it): back up again, then retry
+                self.backups += 1
+                if self.backups > MAX_BACKUPS:
+                    print("Navigation: stuck, she can't turn away from what's in front even after backing up. "
+                          "Navigation is off: move her (or the obstacle) and press n to start again.")
+                    self.set_enabled(False)
+                    return
+                self.avoid = "backup"
             elif self.avoid == "turning":
-                self.avoid = None    # turned away from it: carry on
+                self.avoid, self.backups = None, 0  # turned away from it: carry on
             elif self.avoid is None and self.last_move == "forward":
+                self.turns_in_a_row = 0  # drove the whole way without an obstacle: she's getting somewhere
                 self.start_looking(now)  # she stopped somewhere new: look around before moving on
         if self.looking:
             self.step_look(now)
@@ -312,6 +366,14 @@ class Navigator:
             self.avoid, self.last_move, self.moving = "backing", "backup", True
             return
         if self.avoid == "turn":
+            if self.turns_in_a_row >= MAX_TURNS_IN_A_ROW:
+                # Turned all the way round without getting anywhere: obstacles everywhere
+                print("Navigation: stuck, obstacles all around (turned a full circle without finding a way). "
+                      "Navigation is off: move her and press n to start again.")
+                self.set_enabled(False)
+                return
+            self.turns_in_a_row += 1
+            self.last_turn_dir, self.last_turn_at = self.turn_dir, now
             print(f"Navigation: turning {'left' if self.turn_dir > 0 else 'right'} to get around the obstacle")
             self.guard.drive(0, self.turn_dir * SEARCH_TURN_SPEED, SEARCH_TURN_MS,
                              degree=self.turn_dir * OBSTACLE_TURN_DEG)
@@ -332,10 +394,15 @@ class Navigator:
 
     def begin_avoiding(self, front):
         """Something is in the way: stop, back up, look around, then turn left or right."""
-        left, right = self.guard.sensor_cm("front_left"), self.guard.sensor_cm("front_right")
-        self.turn_dir = 1 if (left or 0) >= (right or 0) else -1
+        if self.last_turn_dir and self.clock() - self.last_turn_at < SAME_SIDE_SEC:
+            # Just turned away from another obstacle: turn the same way again. Choosing afresh made her
+            # go left-right-left-right between two walls (e.g. in a corner)
+            self.turn_dir = self.last_turn_dir
+        else:
+            left, right = self.guard.sensor_cm("front_left"), self.guard.sensor_cm("front_right")
+            self.turn_dir = 1 if (left or 0) >= (right or 0) else -1
         print(f"Navigation: obstacle {front:.0f} cm ahead, stopping; will turn {'left' if self.turn_dir > 0 else 'right'}")
-        self.avoid = "backup"
+        self.avoid, self.backups = "backup", 0
 
     def start_looking(self, now):
         """Begin looking around from where she stands (she isn't moving)."""
@@ -389,6 +456,7 @@ class Navigator:
             self.greet_until = 0.0  # left before saying hi (e.g. GO_AWAY): don't say it later
         # Turning the body to face someone fits engaging with them, but would fight the search turns
         self.follower.face_body = state != "search"
+        self.follower.set_engaged(state == "engage")  # eye contact with the person she's with, only them
         if state == "search":
             self.moving = False
             self.avoid = None

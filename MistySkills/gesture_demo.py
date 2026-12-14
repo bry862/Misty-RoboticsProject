@@ -30,6 +30,7 @@ import time
 import random
 import traceback
 from pathlib import Path
+import queue
 
 import cv2
 import mistyPy.RobotCommands
@@ -741,6 +742,11 @@ def main():
     parser.add_argument("--no-faces", action="store_true", help="don't turn Misty's head toward faces")
     parser.add_argument("--navigate", action="store_true",
                         help="Misty looks for people and goes to them by herself (toggle with n)")
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Enable the AI voice assistant"
+    )
     args = parser.parse_args()
     if not args.no_robot and not args.ip:
         parser.error("--ip is required unless you use --no-robot")
@@ -790,10 +796,50 @@ def main():
     print("Ready. Show a gesture (STOP, COME, GO_AWAY, TWIRL) or pet Misty's head/chin.")
     print("Keys in the video window: h = head pat, c = chin pat, n = navigation on/off, q = quit.")
     in_progress = MoveInProgress()
+    voice_events = queue.Queue()
+    voice_stop = threading.Event()
+
+    if args.voice:
+        sys.path.insert(0, str(SKILLS_DIR / "VoiceAssistant"))
+        from main import run_conversation
+
+        def voice_loop():
+            while not voice_stop.is_set():
+                try:
+                    run_conversation(
+                        misty,
+                        ip=args.ip,
+                        use_misty_mic=False,
+                        on_command=voice_events.put
+                    )
+
+                    if voice_stop.wait(GO_AWAY_TIME_MS / 1000):
+                        break
+
+                except Exception as error:
+                    print(f"Voice assistant error: {error}")
+                    voice_stop.wait(1)
+
+        threading.Thread(
+            target=voice_loop,
+            daemon=True
+        ).start()
+
+        print("Voice assistant enabled. Say 'Hey Misty'.")
     try:
         last_frame, frame_seen_at, warned_no_video = None, time.monotonic(), False
         while perception.last_key != "q":
             event = perception.poll()
+            from_voice = False
+
+            if event != "STOP":
+                try:
+                    event = voice_events.get_nowait()
+                    from_voice = True
+                    print(f"Voice event: {event}")
+                except queue.Empty:
+                    pass
+
             if idle and not (navigator and navigator.enabled) and not (follower and follower.sees_face()):
                 try:
                     idle.tick()  # look around / fidget, but not while navigating or looking at someone
@@ -820,7 +866,12 @@ def main():
                     guard.cancel()       # and stops whatever she was driving
             if not event:
                 continue
-            if event == "GO_AWAY" and follower and follower.gesturer() is None:
+            if (
+                event == "GO_AWAY"
+                and not from_voice
+                and follower
+                and follower.gesturer() is None
+            ):
                 print("GO_AWAY ignored: no face next to the hand, so probably not a gesture")
                 continue
             if not in_progress.allows(event, time.monotonic()):
@@ -832,7 +883,7 @@ def main():
                     if idle:
                         idle.notify_activity(BUSY_SEC.get(event, 2.0))
                     following = react(misty, guard, event, follower)
-                    if follower and follower.sees_face() and event == "GO_AWAY":
+                    if follower and follower.sees_face() and event == "GO_AWAY" and not from_voice:
                         # remember the person who made the gesture, not just whoever she's looking at
                         memory.mark(follower.gesturer_id(), "sent away")
                     if navigator:
@@ -842,6 +893,7 @@ def main():
                 except requests.RequestException as error:
                     print(f"  Misty didn't respond: {error}")  # keep going, don't crash the demo
     finally:
+        voice_stop.set()
         if navigator:
             navigator.close()
         if follower:

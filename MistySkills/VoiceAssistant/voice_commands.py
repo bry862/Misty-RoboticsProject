@@ -22,7 +22,6 @@ def detect_command(text):
         "give me some space"
     }:
         return "GO_AWAY"
-
     return None
 
 

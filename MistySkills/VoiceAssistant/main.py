@@ -40,7 +40,12 @@ def is_goodbye(text):
 
 
 # Keep the conversation going without requiring the wake word again
-def run_conversation(misty, ip=None, use_misty_mic=False):
+def run_conversation(
+    misty,
+    ip=None,
+    use_misty_mic=False,
+    on_command=None
+):
     # A fresh history is created for each conversation
     history = []
 
@@ -63,9 +68,14 @@ def run_conversation(misty, ip=None, use_misty_mic=False):
 
         if command == "GO_AWAY":
             print("Voice command detected: GO_AWAY")
-            speak("Okay, I'll leave you alone.", misty, ip)
+
+            if on_command is not None:
+                on_command(command)
+            else:
+                speak("Okay, I'll leave you alone.", misty, ip)
+
             break
-          
+
         # Check if the user wants to end the conversation
         if is_goodbye(question):
             speak("Goodbye! It was nice talking to you.", misty, ip)

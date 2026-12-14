@@ -10,9 +10,9 @@ from collections import deque
 # Audio recording and speech recognition settings
 SAMPLE_RATE = 16000
 BLOCK_DURATION = 0.1
-SILENCE_DURATION = 0.8
+SILENCE_DURATION = 1.5
 VOLUME_THRESHOLD = 0.008
-MAX_RECORD_SECONDS = 15
+MAX_RECORD_SECONDS = 20
 PRE_ROLL_SECONDS = 1.0
 
 print("Loading speech recognition model...")
@@ -24,7 +24,7 @@ model = WhisperModel(
 )
 
 
-def record_audio(filename):
+def record_audio(filename, timeout=None):
     block_size = int(SAMPLE_RATE * BLOCK_DURATION)
 
     audio_blocks = []
@@ -47,9 +47,16 @@ def record_audio(filename):
         blocksize=block_size
     ) as stream:
 
+        # Optional limit on waiting for speech to begin
+        waiting_since = time.monotonic()
+
         while True:
+            if not speech_started and timeout is not None:
+                if time.monotonic() - waiting_since >= timeout:
+                    return False
+
             audio, overflowed = stream.read(block_size)
-            
+
             # Calculate the volume of the current audio block
             volume = float(
                 np.sqrt(np.mean(audio ** 2))
@@ -80,6 +87,7 @@ def record_audio(filename):
             # Stop recording if silence has been long enough or max time reached
             if silence_time >= SILENCE_DURATION:
                 break
+
             # Stop recording if max recording time has been reached
             if time.monotonic() - start_time >= MAX_RECORD_SECONDS:
                 break
@@ -95,6 +103,8 @@ def record_audio(filename):
     write(filename, SAMPLE_RATE, recording)
 
     print("Recording finished.")
+
+    return True
 
 
 # Convert recorded speech into text using Whisper
@@ -113,12 +123,13 @@ def transcribe_audio(filename):
     return text.strip()
 
 
-def listen():
+def listen(timeout=None):
     # Store the recording temporarily and automatically delete it after use
     with tempfile.TemporaryDirectory() as folder:
         filename = Path(folder) / "question.wav"
 
-        record_audio(filename)
+        if not record_audio(filename, timeout=timeout):
+            return ""
 
         return transcribe_audio(filename)
 
@@ -137,4 +148,3 @@ if __name__ == "__main__":
 
     except KeyboardInterrupt:
         print("\nStopped listening.")
-

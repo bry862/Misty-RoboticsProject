@@ -24,16 +24,25 @@ If you do not know something, say so.
 
 
 # Function to get AI response from Gemini
-def get_response(question):
+def get_response(question, history=None):
+    # Keep previous turns only when conversational mode supplies a history
+    user_message = types.Content(role="user", parts=[types.Part(text=question)])
+    contents = question if history is None else [*history, user_message]
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-        contents=question,
+        contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT
         )
     )
 
-    return response.text
+    answer = response.text
+    if history is not None and answer:
+        history.extend([
+            user_message,
+            types.Content(role="model", parts=[types.Part(text=answer)])
+        ])
+    return answer
 
 
 # Test AI responses without connecting to Misty

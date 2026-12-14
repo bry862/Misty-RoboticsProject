@@ -1,21 +1,91 @@
 import argparse
+import re
 import subprocess
 import time
 
+from native_listener import listen_native
+from native_speaker import speak_native
 from speech_listener import listen
 from ai_responder import get_response
-from wake_word import wait_for_question
+from wake_word import wait_for_question, extract_question
+
 
 # Use Misty's speakers when connected, otherwise use the Mac
-def speak(text, misty=None):
+def speak(text, misty=None, ip=None):
     if misty is None:
         subprocess.run(["say", text], check=True)
     else:
-        response = misty.speak(text=text)
-        response.raise_for_status()
+        speak_native(ip, text)
 
-        # Estimate speaking time to avoid recording Misty's own response
-        time.sleep(max(2, len(text.split()) / 2))
+
+# Maximum time to wait for a follow-up response
+CONVERSATION_TIMEOUT = 10
+
+
+# Check if the user wants to end the conversation
+def is_goodbye(text):
+    normalized = re.sub(r"[^a-z ]", " ", text.lower())
+    normalized = " ".join(normalized.split())
+
+    return normalized in {
+        "goodbye",
+        "goodbye misty",
+        "bye",
+        "bye misty",
+        "good bye misty",
+        "stop listening",
+        "stop listening misty"
+    }
+
+
+# Keep the conversation going without requiring the wake word again
+def run_conversation(misty, ip=None, use_misty_mic=False):
+    # A fresh history is created for each conversation
+    history = []
+
+    # Select the microphone for initial activation
+    if use_misty_mic:
+        question = listen_native(ip, wake_word=True)
+    else:
+        question = wait_for_question(
+            on_wake=lambda: speak("Yes?", misty, ip)
+        )
+
+    while question:
+        extracted = extract_question(question)
+
+        if extracted is not None:
+            question = extracted
+
+        # Check if the user wants to end the conversation
+        if is_goodbye(question):
+            speak("Goodbye! It was nice talking to you.", misty, ip)
+            break
+
+        if question:
+            print(f"You: {question}")
+            print("Misty is thinking...")
+
+            answer = get_response(question, history=history)
+
+            if not answer:
+                print("No AI response received.")
+                break
+
+            print(f"Misty: {answer}")
+            speak(answer, misty, ip)
+
+        # Listen for a follow-up using the selected microphone
+        if use_misty_mic:
+            question = listen_native(ip, wake_word=False)
+        else:
+            print("Listening for a follow-up (10 seconds)...")
+            question = listen(timeout=CONVERSATION_TIMEOUT)
+
+        if not question:
+            print("No follow-up detected.")
+
+    print("Conversation ended.")
 
 
 def main():
@@ -38,17 +108,22 @@ def main():
         help="Activate by saying Hey Misty"
     )
 
+    parser.add_argument(
+        "--conversation",
+        action="store_true",
+        help="Keep listening for follow-up questions after activation"
+    )
+
     args = parser.parse_args()
+
+    # Conversational mode automatically enables wake-word detection
+    if args.conversation:
+        args.wake_word = True
 
     if args.misty_mic and not args.ip:
         parser.error("--misty-mic requires --ip")
 
-    if args.misty_mic and args.wake_word:
-        parser.error(
-            "Wake-word mode currently requires the Mac microphone."
-        )
-
-    #Connect to Misty if an IP address is provided
+    # Connect to Misty if an IP address is provided
     misty = None
 
     if args.ip:
@@ -63,6 +138,10 @@ def main():
         print("Local mode")
 
     print("\nMisty Voice Assistant")
+
+    if args.conversation:
+        print("Conversational mode enabled.")
+        print("Say Goodbye, Misty to end a conversation.")
 
     if args.wake_word:
         print("Say 'Hey Misty' to activate.")
@@ -80,11 +159,26 @@ def main():
                     break
 
             try:
+                # Run conversational mode if enabled
+                if args.conversation:
+                    run_conversation(
+                        misty,
+                        ip=args.ip,
+                        use_misty_mic=args.misty_mic
+                    )
+                    continue
+
                 # Select activation and microphone
                 if args.wake_word:
-                    question = wait_for_question(
-                        on_wake=lambda: speak("Yes?", misty)
-                    )
+                    if args.misty_mic:
+                        question = listen_native(
+                            args.ip,
+                            wake_word=True
+                        )
+                    else:
+                        question = wait_for_question(
+                            on_wake=lambda: speak("Yes?", misty, args.ip)
+                        )
 
                 elif args.misty_mic:
                     from misty_audio import listen_misty
@@ -100,7 +194,7 @@ def main():
                 print(f"You: {question}")
                 print("Misty is thinking...")
 
-                #Send the question to Gemini and generate a response
+                # Send the question to Gemini and generate a response
                 answer = get_response(question)
 
                 if not answer:
@@ -110,7 +204,7 @@ def main():
                 print(f"Misty: {answer}")
 
                 # Read the generated response aloud
-                speak(answer, misty)
+                speak(answer, misty, args.ip)
 
             except Exception as e:
                 print(f"Error: {e}")
@@ -122,7 +216,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-

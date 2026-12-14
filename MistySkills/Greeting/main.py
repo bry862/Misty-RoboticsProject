@@ -21,7 +21,7 @@ ENROLL_BELOW = 0.30             # only enroll if the best score is clearly a str
 MIN_ENROLL_DET_SCORE = 0.7      # don't enroll low-quality detections
 MIN_ENROLL_FACE_PX = 90         # bbox width; skip tiny, far-away faces
 
-TRACKING_DISTANCE_THRESHOLD_CM = 100.0
+TRACKING_DISTANCE_THRESHOLD_CM = 300.0
 KNOWN_WIDTH_CM = 15.0
 FOCAL_LENGTH_PIXELS_640 = 600.0  # calibrated for a 640px-wide frame; scaled below
 
@@ -48,6 +48,13 @@ HEAD_VELOCITY = 100             # NOTE: misty_client.move_head_safely clamps thi
 YAW_SIGN = -1.0                 # face right of center -> negative yaw delta
 PITCH_SIGN = 1.0                # face below center -> positive pitch delta
 
+
+### New Feature: 
+
+# Body turn (when the head runs out of range)
+BODY_TURN_MARGIN_DEG = 3.0      # head must be this far past its limit before the body turns
+MAX_BODY_TURN_DEG = 60.0        # cap on a single body turn
+BODY_SIGN = 1.0                 # flip if the body turns the wrong way
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
@@ -174,20 +181,29 @@ class HeadController:
         yaw_delta = YAW_SIGN * error_x * DEG_PER_PIXEL * GAIN
         pitch_delta = PITCH_SIGN * error_y * DEG_PER_PIXEL * GAIN
 
-        # Cap the step size
+        ### Cap the step size
+               # Cap the step size
         yaw_delta = clamp(yaw_delta, -MAX_STEP_DEG, MAX_STEP_DEG)
         pitch_delta = clamp(pitch_delta, -MAX_STEP_DEG, MAX_STEP_DEG)
 
-        # Clamp the *state* so it can't wind up beyond the real limits
-        new_yaw = clamp(self.yaw + yaw_delta, -YAW_LIMIT, YAW_LIMIT)
+        # Where the head would need to point if it had no mechanical limit
+        raw_yaw = self.yaw + yaw_delta
+        new_yaw = clamp(raw_yaw, -YAW_LIMIT, YAW_LIMIT)
         new_pitch = clamp(self.pitch + pitch_delta, -PITCH_LIMIT, PITCH_LIMIT)
 
-        # Ignore tiny corrections
-        if abs(new_yaw - self.yaw) < MIN_MOVE_DEG and abs(new_pitch - self.pitch) < MIN_MOVE_DEG:
+        # Whatever the head can't cover is handed to the body.
+        # The head stays pinned at its limit; it does not recenter.
+        excess = raw_yaw - new_yaw
+        body_turn = 0.0
+        if abs(excess) >= BODY_TURN_MARGIN_DEG:
+            body_turn = clamp(excess, -MAX_BODY_TURN_DEG, MAX_BODY_TURN_DEG)
+        elif (abs(new_yaw - self.yaw) < MIN_MOVE_DEG
+              and abs(new_pitch - self.pitch) < MIN_MOVE_DEG):
+            # Ignore tiny corrections (only when the body isn't turning)
             return None
 
         self.yaw, self.pitch = new_yaw, new_pitch
-        return new_yaw, new_pitch
+        return new_yaw, new_pitch, body_turn
 
 head_controller = HeadController()
 
@@ -199,14 +215,21 @@ def track_face(bbox, frame_w, frame_h, note=""):
     if command is None:
         return
 
-    yaw, pitch = command
+    ###
+    yaw, pitch, body_turn = command
     ex, ey = head_controller.last_error
     t = time.time() - START_TIME
+
+    body_duration = 0.0
+    if body_turn:
+        print(f"[{t:7.1f}s] Head at limit -> turning body {body_turn:+.1f}°")
+        body_duration = client.turn_body(BODY_SIGN * body_turn)
+
     print(f"[{t:7.1f}s] Error ({ex:+.0f}, {ey:+.0f}) px | Head -> Yaw {yaw:.1f}° | Pitch {pitch:.1f}° | {note}")
     client.move_head_safely(pitch=pitch, yaw=yaw, velocity=HEAD_VELOCITY)
 
-    # Ignore events until the head has (mostly) stopped moving
-    ignore_until = time.time() + SETTLE_SECONDS
+    # Ignore events until the head AND body have stopped moving
+    ignore_until = time.time() + SETTLE_SECONDS + body_duration
 
 def handle_face_event(data):
     if not debug_state["printed_event"]:

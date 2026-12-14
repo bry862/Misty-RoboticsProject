@@ -11,9 +11,9 @@ from collections import deque
 SAMPLE_RATE = 16000
 BLOCK_DURATION = 0.1
 SILENCE_DURATION = 0.8
-VOLUME_THRESHOLD = 0.015
+VOLUME_THRESHOLD = 0.008
 MAX_RECORD_SECONDS = 15
-PRE_ROLL_SECONDS = 0.5
+PRE_ROLL_SECONDS = 1.0
 
 print("Loading speech recognition model...")
 

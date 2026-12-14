@@ -24,7 +24,7 @@ MIN_ENROLL_DET_SCORE = 0.8      # don't enroll low-quality detections
 MIN_ENROLL_FACE_PX = 120        # bbox width; ~75 cm or closer (skip small, far-away faces)
 ENROLL_MAX_NOSE_OFFSET = 0.2    # facing her: nose within this far of the eyes' middle (in eye distances)
 
-TRACKING_DISTANCE_THRESHOLD_CM = 100.0
+TRACKING_DISTANCE_THRESHOLD_CM = 300.0
 KNOWN_WIDTH_CM = 15.0
 FOCAL_LENGTH_PIXELS_640 = 600.0  # calibrated for a 640px-wide frame; scaled below
 
@@ -53,6 +53,11 @@ HEAD_VELOCITY = 100             # NOTE: misty_client.move_head_safely clamps thi
 # If the head moves the wrong way, flip these
 YAW_SIGN = -1.0                 # face right of center -> negative yaw delta
 PITCH_SIGN = 1.0                # face below center -> positive pitch delta
+
+# Body turn (when the head runs out of range)
+BODY_TURN_MARGIN_DEG = 3.0      # head must be this far past its limit before the body turns
+MAX_BODY_TURN_DEG = 60.0        # cap on a single body turn
+BODY_SIGN = 1.0                 # flip if the body turns the wrong way
 
 
 def clamp(value, low, high):
@@ -151,7 +156,8 @@ class HeadController:
     """
     Pure tracking math: no robot calls, no sleeping, no printing.
     Give it a face bounding box and frame size; it returns the new absolute
-    (yaw, pitch) to command, or None if the head should stay put.
+    (yaw, pitch, body_turn) to command, or None if the head should stay put.
+    body_turn is how many degrees the body should turn (0 if the head can reach).
     All tuning of the control behavior happens in here.
     """
 
@@ -188,13 +194,21 @@ class HeadController:
         yaw_delta = clamp(yaw_delta, -MAX_STEP_DEG, MAX_STEP_DEG)
         pitch_delta = clamp(pitch_delta, -MAX_STEP_DEG, MAX_STEP_DEG)
 
-        # Clamp the *state* so it can't wind up beyond the real limits
-        new_yaw = clamp(self.yaw + yaw_delta, -YAW_LIMIT, YAW_LIMIT)
+        # Where the head would need to point if it had no mechanical limit
+        raw_yaw = self.yaw + yaw_delta
+        new_yaw = clamp(raw_yaw, -YAW_LIMIT, YAW_LIMIT)
         new_pitch = clamp(self.pitch + pitch_delta, -PITCH_UP_LIMIT, PITCH_LIMIT)
 
-        # Ignore tiny corrections
-        if abs(new_yaw - self.yaw) < MIN_MOVE_DEG and abs(new_pitch - self.pitch) < MIN_MOVE_DEG:
+        # Whatever the head can't cover is handed to the body.
+        # The head stays pinned at its limit; it does not recenter.
+        excess = raw_yaw - new_yaw
+        body_turn = 0.0
+        if abs(excess) >= BODY_TURN_MARGIN_DEG:
+            body_turn = clamp(excess, -MAX_BODY_TURN_DEG, MAX_BODY_TURN_DEG)
+        elif (abs(new_yaw - self.yaw) < MIN_MOVE_DEG
+              and abs(new_pitch - self.pitch) < MIN_MOVE_DEG):
+            # Ignore tiny corrections (only when the body isn't turning)
             return None
 
         self.yaw, self.pitch = new_yaw, new_pitch
-        return new_yaw, new_pitch
+        return new_yaw, new_pitch, body_turn

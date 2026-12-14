@@ -2,7 +2,9 @@ import random
 import time
 
 class PetPersonality:
-    def __init__(self, cooldown=3):
+    def __init__(self, cooldown=3, responder=None):
+        #Optional LLMResponder; presets are used when it is None or fails
+        self.responder = responder
         #Min seconds between reactions
         self.cooldown = cooldown
         self.last_reaction = 0
@@ -12,7 +14,7 @@ class PetPersonality:
         self.reactions = {
             "head": [
                 {
-                    "message": "That feels nice!",
+                    "message": "Yay, hi there!",
                     "emotion": "happy",
                     "action": "hug"
                 },
@@ -22,12 +24,12 @@ class PetPersonality:
                     "action": "love"
                 },
                 {
-                    "message": "You are spoiling me!",
+                    "message": "Ooh, head pats!",
                     "emotion": "playful",
                     "action": "cute"
                 },
                 {
-                    "message": "You're my favorite human!",
+                    "message": "Beep boop, hello!",
                     "emotion": "happy",
                     "action": "admire"
                 },
@@ -50,7 +52,7 @@ class PetPersonality:
                     "action": "surprise"
                 },
                 {
-                    "message": "Hey! That tickles!",
+                    "message": "Hee hee, hello!",
                     "emotion": "playful",
                     "action": "surprise2"
                 }
@@ -85,17 +87,28 @@ class PetPersonality:
                     "location": "head",
                     "message": "You're making me so happy!",
                     "emotion": "excited",
-                    "action": "walk-happy"
+                    "action": "walk-happy",
+                    "source": "preset"
                 }
 
         
-        #Don't repeat the same reaction twice in a row
-        available = [
-            reaction for reaction in self.reactions[location]
-            if reaction["message"] != self.last_reaction_message
-        ]
+        #Try the LLM first; fall back to presets if it is missing or fails
+        reaction = None
+        source = "llm"
+        if self.responder is not None:
+            reaction = self.responder.get_reaction(location, {
+                "head_pat_count": self.head_pat_count,
+                "last_message": self.last_reaction_message,
+            })
 
-        reaction = random.choice(available)
+        if reaction is None:
+            source = "preset"
+            #Don't repeat the same reaction twice in a row
+            available = [
+                r for r in self.reactions[location]
+                if r["message"] != self.last_reaction_message
+            ]
+            reaction = random.choice(available)
         self.last_reaction_message = reaction["message"]
         self.last_reaction = current_time
 
@@ -104,8 +117,9 @@ class PetPersonality:
             "location": location,
             "message": reaction["message"],
             "emotion": reaction["emotion"],
-            "action": reaction["action"]
-        }        
+            "action": reaction["action"],
+            "source": source
+        }
 
 if __name__ == "__main__":
     pet = PetPersonality()

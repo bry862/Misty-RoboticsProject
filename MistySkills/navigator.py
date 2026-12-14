@@ -5,8 +5,8 @@
             forward a bit with the head still. Then stop, look around again, and repeat.
             Something in the way: stop, back up, look around, then turn left or right (toward
             the side with more room) and drive on.
-    APPROACH Drive to the closest person she hasn't talked with yet (FaceFollower does
-            the driving, through the safety guard) and stop at a safe distance.
+    APPROACH Drive to the closest person she hasn't talked with yet who is LOOKING AT HER
+
     ENGAGE  Greet them ("Hi! I'm Misty! ..." the first time she meets someone, "Did you miss
             me?" after that), then stay for ENGAGE_SEC so they can use gestures or pet her.
             If nothing happens, turn away and search again
@@ -45,6 +45,86 @@ SCAN_POSITIONS = ((0, -25), (35, -25), (35, -10), (0, -10), (-35, -10), (-35, -2
 SCAN_DWELL_SEC = 1.5       # how long she looks in each direction
 DRIVE_HEAD = (0, -20)      # where the head looks (and stays) while she drives: ahead, a little up
 
+LOOK_MAX_YAW_DEG = 25      # face turned left/right less than this = looking at Misty
+LOOK_MAX_PITCH_DEG = 25    # face tilted up/down less than this = looking at Misty
+LOOK_MAX_NOSE_OFFSET = 0.25  # backup if there's no head pose: nose this far off the eyes' middle (in eye distances)
+LOOK_HOLD_SEC = 1.0        # must look at her this long first (a glance while walking past doesn't count)
+LOOK_LOST_SEC = 2.0        # still counts as interested if they looked away for less than this
+
+
+def face_center(face):
+    x1, y1, x2, y2 = face.bbox[:4]
+    return ((x1 + x2) / 2, (y1 + y2) / 2)
+
+
+def width_of_face(face):
+    return max(1.0, face.bbox[2] - face.bbox[0])
+
+
+def looks_at_misty(face):
+    """True if the face is turned toward Misty's camera """
+    #check head angle
+    pose = getattr(face, "pose", None) # pitch, yaw in degrees
+    if pose is not None and len(pose) >= 2:
+        pitch, yaw = float(pose[0]), float(pose[1])
+        return abs(yaw) <= LOOK_MAX_YAW_DEG and abs(pitch) <= LOOK_MAX_PITCH_DEG
+    # if head pose isn't available, check the nose position relative to the eyes (if available)
+    kps = getattr(face, "kps", None)  # left eye, right eye, nose, mouth left, mouth right
+    if kps is not None and len(kps) >= 3:
+        left_eye, right_eye, nose = kps[0], kps[1], kps[2]
+        eye_dist = abs(right_eye[0] - left_eye[0])
+        if eye_dist > 0: #if it's zero, than something is wrong
+            return abs(nose[0] - (left_eye[0] + right_eye[0]) / 2) / eye_dist <= LOOK_MAX_NOSE_OFFSET
+    return True
+
+
+class AttentionTracker:
+    """Remembers who has been looking at Misty, and since when"""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()  # used by the navigator's and FaceFollower's threads
+        self.watchers = []  # [{"id", "center", "size", "since", "last"}]: people looking at her
+
+    def _match(self, face, watchers):
+        person = getattr(face, "person_id", None) #id
+        if person is not None:
+            for w in watchers:
+                if w["id"] == person:
+                    return w
+        cx, cy = face_center(face)
+        # check nearby detections (same person may be detected with different IDs, or no ID at all)
+        near = [w for w in watchers if w["id"] in (None, person)
+                and ((cx - w["center"][0]) ** 2 + (cy - w["center"][1]) ** 2) ** 0.5 / w["size"] <= 1.5]
+        return min(near, key=lambda w: (cx - w["center"][0]) ** 2 + (cy - w["center"][1]) ** 2, default=None)
+
+    def interested(self, faces):
+        """Update with the faces in the latest frame; return the ones interested in Misty."""
+        now = self.clock()
+        with self.lock:
+            unmatched, kept, result = list(self.watchers), [], []
+            for face in faces:
+                w = self._match(face, unmatched)
+                if w is not None:
+                    unmatched.remove(w)
+                looking = looks_at_misty(face)
+                if w is None:
+                    if not looking:
+                        continue
+                    w = {"since": now, "last": now}  # just started looking
+                elif not looking and now - w["last"] > LOOK_LOST_SEC:
+                    continue  # looked away too long: not interested anymore
+                if looking:
+                    w["last"] = now
+                w["id"], w["center"], w["size"] = getattr(face, "person_id", None), face_center(face), width_of_face(face)
+                kept.append(w)
+                if now - w["since"] >= LOOK_HOLD_SEC:
+                    result.append(face)
+            # Faces missing from this frame (missed by detection for a moment) are kept briefly
+            kept += [w for w in unmatched if now - w["last"] <= LOOK_LOST_SEC]
+            self.watchers = kept
+            return result
+
 
 class Navigator:
     """Search / approach / engage loop"""
@@ -67,7 +147,9 @@ class Navigator:
         self.skip_unknown_for = 0.0
         self.approach_unknown = False   # is the person she's approaching unrecognized (no ID)?
         self.approach_person = None     # ID of who she set out to approach (None if unrecognized)
+        self.approach_called = False    # approaching because of COME? (then FaceFollower already spoke)
         self.greet_until = 0.0          # reached someone: say hi once recognized, or at this time at the latest
+        self.attention = AttentionTracker(clock)  # who is looking at her (only they get approached)
         self._running = False
         self._thread = None
 
@@ -94,6 +176,7 @@ class Navigator:
             self.set_state("search")  # she already turned around as part of GO_AWAY
         elif gesture == "COME" and following:
             self.approach_unknown = self.follower.current_person is None
+            self.approach_called = True  # when she gets there she asks "What is it?" instead of greeting
             self.set_state("approach")
         elif gesture == "COME":
             self.hold(reaction_sec)
@@ -122,9 +205,11 @@ class Navigator:
 
 
     def pick(self, faces):
-        """The person to approach: the closest one she hasn't talked with, or None."""
+        """The person to approach: the closest one who is looking at her and she hasn't
+        talked with, or None. (Also used while approaching: if they stop looking, she stops.)"""
         # Unsure detections are often not faces at all (a picture, a pattern): don't drive to them
         faces = [f for f in faces if getattr(f, "det_score", 1.0) >= MIN_FACE_CONFIDENCE]
+        faces = self.attention.interested(faces)  # only people looking at her (respecting attention)
         if self.clock() < self.skip_unknown_for:
             faces = [f for f in faces if getattr(f, "person_id", None) is not None]
         return self.memory.closest_new_person(faces)
@@ -166,8 +251,10 @@ class Navigator:
             # Couldn't tell who it was: don't walk straight back to the same unrecognized face
             self.skip_unknown_for = now + SKIP_UNKNOWN_SEC
         if reason.startswith("reached"):
-            # Say hi once she knows who this is (see step_greet), so it counts for the right person
-            self.greet_until = now + GREET_WAIT_SEC
+            if not self.approach_called:
+                # Say hi once she knows who this is (see step_greet), so it counts for the right person
+                self.greet_until = now + GREET_WAIT_SEC
+            # (after COME, FaceFollower already asked "What is it?": no second greeting)
             self.set_state("engage")
             self.wait_for_gesture = now + ENGAGE_SEC
         else:
@@ -187,6 +274,7 @@ class Navigator:
             person = getattr(candidate, "person_id", None)
             self.approach_unknown = person is None
             self.approach_person = person
+            self.approach_called = False  # her own approach: she greets when she gets there
             print(f"Navigation: approaching {person or 'someone new'}")
             self.follower.start_following(choose=self.pick)
             self.set_state("approach")
@@ -300,7 +388,7 @@ class Navigator:
         if state != "engage":
             self.greet_until = 0.0  # left before saying hi (e.g. GO_AWAY): don't say it later
         # Turning the body to face someone fits engaging with them, but would fight the search turns
-        self.follower.face_body = state != "search"
+        self.follower.face_body = state != "search" or not self.enabled  # navigation off: always allowed
         if state == "search":
             self.moving = False
             self.avoid = None

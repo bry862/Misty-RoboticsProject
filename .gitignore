@@ -6,6 +6,9 @@ __pycache__/
 .venv/
 venv/
 
+# API keys and secrets
+.env
+
 # Editor settings (each person's VS Code setup is different)
 .vscode/
 

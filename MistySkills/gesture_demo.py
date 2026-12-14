@@ -56,6 +56,11 @@ NO_VIDEO_WARN_SEC = 10  # warn if no camera frames arrive for this long
 CAMERA_ROTATION = cv2.ROTATE_90_CLOCKWISE
 COME_SPEED = 12
 COME_TIME_MS = 5000
+COME_ARRIVE_LINES = (   # after COME, when she gets to the person, she says one of these (picked at random)
+    "What is it?",
+    "Okay, what do you need now?",
+    "I'm here! What's up?",
+)
 GO_AWAY_SPEED = 10       # backing up: slow, she can't see behind her (6 didn't move her, 15 was too fast)
 GO_AWAY_BACKUP_MS = 1500
 TURN_DEGREES = 180
@@ -182,9 +187,18 @@ def cancel_turn():
 
 def come_forward(misty, guard):
     """COME when Misty can't see a face: drive forward, slowly lifting her head, and stop
-    SAFE_DISTANCE_CM from whatever is in front (her distance sensors), or after COME_TIME_MS."""
+    SAFE_DISTANCE_CM from whatever is in front (her distance sensors), or after COME_TIME_MS.
+    When she gets there, she asks what they want."""
     check(misty.change_led(red=0, green=0, blue=255))
     move_head(misty, HEAD_UP, COME_TIME_MS / 1000)
+
+    def on_arrive(reason):
+        guard.on_finish = None  # only for this drive
+        if reason.startswith("arrived"):
+            text = random.choice(COME_ARRIVE_LINES)
+            threading.Thread(target=lambda: check(misty.speak(text=text)), daemon=True).start()
+    guard.on_finish = on_arrive
+
     guard.drive(COME_SPEED, 0, COME_TIME_MS, arrive_cm=SAFE_DISTANCE_CM)
 
 
@@ -808,6 +822,10 @@ def main():
                 warned_no_video = True
             if follower and follower.follow_finished:
                 follower.follow_finished = False
+                # Following for COME (not the navigator's own approach) reached the person: ask what they want
+                if in_progress.move == "COME" and time.monotonic() < in_progress.until and \
+                        follower.last_follow_reason.startswith("reached"):
+                    check(misty.speak(text=random.choice(COME_ARRIVE_LINES)))
                 in_progress.end("COME", time.monotonic())  # she reached you early
             if perception.last_key == "h":
                 pet.handle_touch("head")

@@ -87,12 +87,13 @@ class AttentionTracker:
         self.watchers = []  # [{"id", "center", "size", "since", "last"}]: people looking at her
 
     def _match(self, face, watchers):
-        person = getattr(face, "person_id", None) 
+        person = getattr(face, "person_id", None) #id
         if person is not None:
             for w in watchers:
                 if w["id"] == person:
                     return w
         cx, cy = face_center(face)
+        # check nearby detections (same person may be detected with different IDs, or no ID at all)
         near = [w for w in watchers if w["id"] in (None, person)
                 and ((cx - w["center"][0]) ** 2 + (cy - w["center"][1]) ** 2) ** 0.5 / w["size"] <= 1.5]
         return min(near, key=lambda w: (cx - w["center"][0]) ** 2 + (cy - w["center"][1]) ** 2, default=None)
@@ -146,6 +147,7 @@ class Navigator:
         self.skip_unknown_for = 0.0
         self.approach_unknown = False   # is the person she's approaching unrecognized (no ID)?
         self.approach_person = None     # ID of who she set out to approach (None if unrecognized)
+        self.approach_called = False    # approaching because of COME? (then FaceFollower already spoke)
         self.greet_until = 0.0          # reached someone: say hi once recognized, or at this time at the latest
         self.attention = AttentionTracker(clock)  # who is looking at her (only they get approached)
         self._running = False
@@ -174,6 +176,7 @@ class Navigator:
             self.set_state("search")  # she already turned around as part of GO_AWAY
         elif gesture == "COME" and following:
             self.approach_unknown = self.follower.current_person is None
+            self.approach_called = True  # when she gets there she asks "What is it?" instead of greeting
             self.set_state("approach")
         elif gesture == "COME":
             self.hold(reaction_sec)
@@ -248,8 +251,10 @@ class Navigator:
             # Couldn't tell who it was: don't walk straight back to the same unrecognized face
             self.skip_unknown_for = now + SKIP_UNKNOWN_SEC
         if reason.startswith("reached"):
-            # Say hi once she knows who this is (see step_greet), so it counts for the right person
-            self.greet_until = now + GREET_WAIT_SEC
+            if not self.approach_called:
+                # Say hi once she knows who this is (see step_greet), so it counts for the right person
+                self.greet_until = now + GREET_WAIT_SEC
+            # (after COME, FaceFollower already asked "What is it?": no second greeting)
             self.set_state("engage")
             self.wait_for_gesture = now + ENGAGE_SEC
         else:
@@ -269,6 +274,7 @@ class Navigator:
             person = getattr(candidate, "person_id", None)
             self.approach_unknown = person is None
             self.approach_person = person
+            self.approach_called = False  # her own approach: she greets when she gets there
             print(f"Navigation: approaching {person or 'someone new'}")
             self.follower.start_following(choose=self.pick)
             self.set_state("approach")

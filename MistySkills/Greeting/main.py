@@ -6,7 +6,8 @@ import base64
 import threading
 import cv2
 import numpy as np
-from face_tracking import (FaceRecognizer, HeadController, TRACKING_DISTANCE_THRESHOLD_CM, SETTLE_SECONDS, HEAD_VELOCITY)
+from face_tracking import (FaceRecognizer, HeadController, TRACKING_DISTANCE_THRESHOLD_CM, SETTLE_SECONDS, HEAD_VELOCITY,
+                           BODY_SIGN)
 from misty_client import MistyClient
 
 # Tuning settings live in face_tracking.py (shared with ../gesture_demo.py)
@@ -61,14 +62,20 @@ def track_face(bbox, frame_w, frame_h, note=""):
     if command is None:
         return
 
-    yaw, pitch = command
+    yaw, pitch, body_turn = command
     ex, ey = head_controller.last_error
     t = time.time() - START_TIME
+
+    body_duration = 0.0
+    if body_turn:
+        print(f"[{t:7.1f}s] Head at limit -> turning body {body_turn:+.1f}°")
+        body_duration = client.turn_body(BODY_SIGN * body_turn)
+
     print(f"[{t:7.1f}s] Error ({ex:+.0f}, {ey:+.0f}) px | Head -> Yaw {yaw:.1f}° | Pitch {pitch:.1f}° | {note}")
     client.move_head_safely(pitch=pitch, yaw=yaw, velocity=HEAD_VELOCITY)
 
-    # Ignore events until the head has (mostly) stopped moving
-    ignore_until = time.time() + SETTLE_SECONDS
+    # Ignore events until the head AND body have stopped moving
+    ignore_until = time.time() + SETTLE_SECONDS + body_duration
 
 def handle_face_event(data):
     if not debug_state["printed_event"]:

@@ -7,14 +7,19 @@ from mistyPy.EventFilters import EventFilters
 from mistyPy.Events import Events
 
 STOP_CM = 50            # stop if something is closer than this (front or back)
-PERSON_STOP_CM = 50     # stops at ... away from the person to interact
+PERSON_STOP_CM = 40     # driving to a person: the guard pauses her only this close (she arrives at 45, close enough to pet)
 CLEAR_CM = 70           # ...and only resume once it's farther than this (so it doesn't stutter at the edge)
 CLEAR_SEC = 1.0         # how long the way must stay clear before resuming
 MAX_PAUSE_SEC = 10.0    # give up a paused drive after this long
+MAX_PAUSE_REVERSE_SEC = 3.0  # ...but a back-up gives up sooner: waiting 10 s to back up just stalls her
 STALE_SEC = 1.5         # a sensor with no reading for this long counts as blocked
 SENSOR_DEBOUNCE_MS = 50 # how often Misty sends each sensor's reading
 CHECK_SEC = 0.05        # how often the guard checks the sensors while driving
 MIN_DRIVE_MS = 100      # Misty refuses drive commands shorter than this
+# A long drive is sent in short pieces, renewed while it lasts: if the Wi-Fi drops, Misty stops by herself
+# within DRIVE_PIECE_SEC instead of finishing a 4 s drive blind (she bumped into things that way)
+DRIVE_PIECE_SEC = 1.0
+RENEW_BEFORE_SEC = 0.4  # send the next piece this long before the current one runs out
 # Speed limits for every drive, whoever asks for it (% of max)
 MAX_FORWARD_SPEED = 15
 MAX_REVERSE_SPEED = 10  # she can't see behind her (the back distance sensor is unreliable)
@@ -24,6 +29,7 @@ IMU_DEBOUNCE_MS = 50
 HAZARD_PRINT_SEC = 5.0  # print Misty's hazard reports at most this often
 TURN_TOLERANCE_DEG = 5  # stop this short of the angle (she keeps turning a little after the stop)
 TURN_MIN_DEG_PER_SEC = 10  # a turn may take at most as long as turning this slowly would
+TURN_NO_IMU_DEG_PER_SEC = 12  # no IMU: how fast she turns at turning speed 30 (measured: ~50 degrees in 4 s)
 
 AVOID_CM = 90           # start steering away from things closer than this
 AVOID_MAX_TURN = 40     # strongest steering, as angular velocity (% of max). + = left
@@ -63,6 +69,9 @@ class Drive:
         self.paused_at = 0.0
         self.clear_since = None    # while paused: when the way became clear
         self.start_yaw = None      # heading when the turn started (if the IMU is working)
+        self.last_yaw = None       # heading at the last check, and the total turned since the start
+        self.turned_total = 0.0
+        self.sent_until = 0.0      # when the piece of the drive Misty has runs out
 
     @property
     def sensors(self):
@@ -88,8 +97,10 @@ class SafetyGuard:
         self._warned_stale = False
         self._steering = 0          # last steering printed, so it's only printed when it starts/ends
         self.yaw = None             # (heading in degrees, time) from the IMU, or None
+        self.last_end_reason = ""   # why the last drive ended early ("stopped turning, ...", "bumped ...")
         self.rear_blocked = False   # a rear bump sensor was pressed: no backing up until she has moved away
         self._hazard_printed, self._hazard_changes, self._hazard_seen = 0.0, 0, set()
+        self._warned_no_imu = False
         self._hazards = None        # sensors Misty's hazard system last reported (for printing changes)
         self._running = False
         self._thread = None
@@ -171,11 +182,16 @@ class SafetyGuard:
             return self.yaw[0]
 
     def turned_deg(self, d):
-        """How far she has turned since drive d started (0-180, either way), or None."""
+        """How far she has turned since drive d started, or None. Adds up the heading change step by
+        step, so it measures more than 180 degrees too (a full 360 turn ends back at the start heading)."""
         yaw = self.heading()
         if yaw is None or d.start_yaw is None:
             return None
-        return abs((yaw - d.start_yaw + 180) % 360 - 180)
+        if d.last_yaw is None:
+            d.last_yaw = d.start_yaw
+        d.turned_total += (yaw - d.last_yaw + 180) % 360 - 180
+        d.last_yaw = yaw
+        return abs(d.turned_total)
 
     def unpack_distance_message(self, name, data):
         """Called by Misty for each distance reading: take out the distance and status."""
@@ -295,7 +311,16 @@ class SafetyGuard:
             if degree is not None and self.heading() is not None:
                 # The IMU will end the turn: allow enough time for even a slow turn to get there
                 time_ms = max(time_ms, abs(degree) / TURN_MIN_DEG_PER_SEC * 1000)
+            elif degree is not None:
+                # No IMU: turn at the (capped) speed asked for, for as long as that angle usually takes.
+                # (Leaving the angle to Misty made her pick her own speed: fast, sudden turns.)
+                time_ms = abs(degree) / (TURN_NO_IMU_DEG_PER_SEC * max(1, abs(angular)) / 30) * 1000
+                if not self._warned_no_imu:
+                    print("  Safety: no heading (IMU) readings from Misty, so turn angles are estimated "
+                          "(restarting Misty usually brings them back)")
+                    self._warned_no_imu = True
             new = Drive(linear, angular, time_ms, degree, arrive_cm, now, target_cm, steer)
+            self.last_end_reason = ""
             if old and old.state == "paused" and new.sensors and new.sensors == old.sensors:
                 # Still blocked -> pause
                 new.state, new.paused_at, new.clear_since = "paused", old.paused_at, old.clear_since
@@ -336,7 +361,7 @@ class SafetyGuard:
         if d.state == "running":
             if d.degree is not None and d.sent:
                 turned = self.turned_deg(d)
-                if turned is not None and turned >= min(abs(d.degree), 180) - TURN_TOLERANCE_DEG:
+                if turned is not None and turned >= abs(d.degree) - TURN_TOLERANCE_DEG:
                     self._finish(f"turned {turned:.0f} degrees", stop=True)
                     self._moved_away(d)
                     return
@@ -371,11 +396,18 @@ class SafetyGuard:
                 self._send_drive(d, d.end - now, angular)
             elif abs(angular - d.sent_angular) >= AVOID_RESEND_DELTA and now - d.sent_at >= AVOID_RESEND_SEC:
                 self._send_drive(d, d.end - now, angular)  # steering changed: update the drive
+            elif now >= d.sent_until - RENEW_BEFORE_SEC and d.end - d.sent_until > 0.05:
+                try:
+                    self._send_drive(d, d.end - now, d.sent_angular)  # next piece of a long drive
+                except requests.RequestException:
+                    d.sent_until = now + DRIVE_PIECE_SEC  # no connection: she stops when the piece runs out
+                    print("  Safety: can't reach Misty, she'll stop by herself in a moment")
             return
 
         # Paused: wait until the way has been clear for CLEAR_SEC, then resume
-        if now - d.paused_at > MAX_PAUSE_SEC:
-            self._finish(f"gave up, the way stayed blocked for {MAX_PAUSE_SEC:.0f} s", stop=False)
+        max_pause = MAX_PAUSE_REVERSE_SEC if d.linear < 0 else MAX_PAUSE_SEC
+        if now - d.paused_at > max_pause:
+            self._finish(f"gave up, the way stayed blocked for {max_pause:.0f} s", stop=False)
             return
         if self.blocked(d.sensors, CLEAR_CM):
             d.clear_since = None
@@ -400,15 +432,16 @@ class SafetyGuard:
 
     def _send_drive(self, d, seconds, angular=None):
         angular = d.angular if angular is None else angular
+        seconds = min(seconds, DRIVE_PIECE_SEC)  # the rest is sent in further pieces (see _step)
         time_ms = max(MIN_DRIVE_MS, round(seconds * 1000))
         kwargs = dict(linearVelocity=d.linear, angularVelocity=angular, timeMs=time_ms)
         if d.degree is not None:
             if d.start_yaw is None:
                 d.start_yaw = self.heading()
-            if d.start_yaw is None:
-                kwargs["degree"] = d.degree  # no IMU: leave the angle to Misty
+            # No IMU: no "degree" either, so Misty keeps to our speed; the time sets the angle (see drive)
         self.misty.drive_time(**kwargs)
         d.sent, d.sent_angular, d.sent_at = True, angular, self.clock()
+        d.sent_until = d.sent_at + time_ms / 1000
 
     def _send_stop(self):
         self.misty.stop()
@@ -416,6 +449,7 @@ class SafetyGuard:
     def _finish(self, reason, stop):
         d = self.drive_cmd
         d.state, d.reason = "done", reason
+        self.last_end_reason = reason
         if stop:
             self._send_stop()
         print(f"  Safety: drive ended, {reason}")

@@ -388,7 +388,7 @@ class Navigator:
         if state != "engage":
             self.greet_until = 0.0  # left before saying hi (e.g. GO_AWAY): don't say it later
         # Turning the body to face someone fits engaging with them, but would fight the search turns
-        self.follower.face_body = state != "search"
+        self.follower.face_body = state != "search" or not self.enabled  # navigation off: always allowed
         if state == "search":
             self.moving = False
             self.avoid = None

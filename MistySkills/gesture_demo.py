@@ -11,7 +11,7 @@ Hand gestures (seen by the camera):
     TWIRL   -> (index finger drawing circles) purple LED, Misty spins in place
 
 Face tracking (see ./Greeting/face_tracking.py):
-    Misty turns her head toward the closest face within 1 m, and remembers new faces.
+    Misty turns her head toward the closest face within 3 m, and remembers new faces.
     During COME she follows your face at any distance. It pauses after STOP and during
     GO_AWAY. Needs insightface; turn off with --no-faces.
 
@@ -321,6 +321,7 @@ class FaceFollower:
         self.face_body = True          # may she turn her body to face people? (off while the navigator searches)
         self.body_hold_until = 0.0     # no body turns before this (after STOP)
         self.off_side_since = None     # when the person first was well off to one side
+        self.head_at_limit = False     # face_tracking said the head can't turn further (its body_turn > 0)
         self.running = True
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
@@ -396,8 +397,8 @@ class FaceFollower:
             return False
         if self.off_side_since is None:
             self.off_side_since = now
-        if now - self.off_side_since < BODY_TURN_HOLD_SEC:
-            return False
+        if now - self.off_side_since < BODY_TURN_HOLD_SEC and not self.head_at_limit:
+            return False  # wait a moment, unless the head is already at its limit: then turn right away
         self.off_side_since = None
 
         print(f"Turning to face {person or 'you'} ({abs(side_deg):.0f} degrees {'left' if side_deg > 0 else 'right'})")
@@ -412,6 +413,7 @@ class FaceFollower:
         direction = BODY_TURN_SIGN * (1 if side_deg > 0 else -1)
         self.guard.drive(0, direction * BODY_TURN_SPEED, round(turn_sec * 1000), degree=direction * round(abs(side_deg)))
         self.head.reset(yaw=0, pitch=self.head.pitch)
+        self.head_at_limit = False
         check(self.misty.move_head(pitch=float(self.head.pitch), roll=0, yaw=0, duration=turn_sec, units="degrees"))
         self.paused_until = now + turn_sec + BODY_SETTLE_SEC  # frames during the turn are blurred and late
 
@@ -520,6 +522,7 @@ class FaceFollower:
                         if following:
                             self.drive_toward(target, distance_cm, frame.shape[1])
                         command = self.head.compute(target.bbox, frame.shape[1], frame.shape[0])
+                        self.head_at_limit = bool(command and command[2])
                         if command and self.following():
                             self.head.yaw = 0  # the body does the turning; the head only tilts
                             command = (0, command[1])

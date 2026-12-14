@@ -8,6 +8,10 @@ onnxruntime==1.31.1
 # Misty's official Python SDK (not on PyPI; the "mistyPy" there is an old 2018 version)
 Misty-SDK @ git+https://github.com/MistyCommunity/Python-SDK.git@2b7a58f63dc5c4dc89f96078c50795e9408c92ba
 websocket-client==0.57.0  # the SDK requires 0.57.0 or older
-# Gemini pet reactions
+
+# Voice Assistant and Gemini pet reactions
 google-genai
 python-dotenv
+faster-whisper
+sounddevice
+scipy

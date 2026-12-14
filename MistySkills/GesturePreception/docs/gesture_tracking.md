@@ -126,10 +126,20 @@ Obstacle (something closer than 70 cm in front, OBSTACLE_TURN_CM):
         - still in the way after the turn -> turn again the same way
         - bumped something behind -> skip the back up
 
-APPROACH: new person detected (not in people_processed) -> pick the closest one (biggest face)
-          -> move toward this person and stop ~50 cm away (see COME)
+APPROACH: new person detected (not in people_processed) AND looking at Misty for 1 s
+          -> pick the closest one (biggest face)
+          -> move toward this person and stop ~50 cm away
           reached -> save to memory as "talked" -> ENGAGE
-          lost the face / blocked -> back to SEARCH
+          lost the face / blocked / stopped looking at her -> back to SEARCH
+
+#### Only approach people who look at her
+Looking = face turned toward Misty's camera: head pose (yaw and pitch) under 25 degrees
+- backup if no head pose: nose in the middle between the eyes
+- has to look 1 s (LOOK_HOLD_SEC) -> a glance while walking past doesn't count
+- looks away less than 2 s (LOOK_LOST_SEC) -> still interested
+- looks away longer during APPROACH -> she stops coming
+- busy people (looking at a laptop, talking to someone) -> left alone
+- gestures (COME, GO_AWAY, ...) don't need eye contact: a gesture is already an invitation
 
 ENGAGE: wait up to 4 s for face recognition (GREET_WAIT_SEC), so the hello counts for the right person
         -> first time: "Hi! I'm Misty! How are you doing today?", after that: "Did you miss me?"

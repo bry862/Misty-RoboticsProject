@@ -8,3 +8,5 @@ venv/
 
 # Editor settings (each person's VS Code setup is different)
 .vscode/
+# API keys and secrets
+.env

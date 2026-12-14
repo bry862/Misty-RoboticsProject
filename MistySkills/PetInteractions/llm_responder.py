@@ -4,9 +4,11 @@ get_reaction() returns a {"message", "emotion", "action"} dict in the same shape
 as the presets, or None on any failure so the caller can use a preset instead.
 """
 import json
+import os
 import random
 import re
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 # Only names the presets already use, so Misty is never asked for something
 # she can't do.
@@ -15,8 +17,8 @@ ALLOWED_ACTIONS = {"hug", "love", "cute", "admire", "admire2", "surprise", "surp
 MAX_MESSAGE_WORDS = 12
 # One is picked at random per touch so replies don't all sound alike
 TOPICS = [
-    "saying hi", "being a robot", "a silly beep boop", "enjoying head pats",
-    "dancing", "your robot circuits",
+    "saying hello", "being glad to say hi", "being ready to help",
+    "being in a good mood", "thanking them for saying hi",
 ]
 # Too intimate for someone Misty may have only just met
 PERSONAL_WORDS = re.compile(
@@ -37,10 +39,13 @@ BLOCKED_WORDS = re.compile(
     r"soft\w*|gentl\w*|rub\w*|strok\w*|pleasur\w*|delight\w*|warm\w*|"
     r"scratch\w*|ooh+|mmm+)\b", re.IGNORECASE)
 
-SYSTEM_PROMPT = f"""You are Misty, a robot companion pet, and a person just petted you.
-You are cheerful, calm and pet-like. The person may be a stranger, so keep it
+SYSTEM_PROMPT = f"""You are Misty, a friendly and cheerful companion robot, and a person just patted you to say hi.
+You are a companion, not a pet: talk the way a polite, warm person would. Your message is spoken out loud, so use plain words:
+no markdown, emojis or special formatting. The person may be a stranger, so keep it
 casual and light: nothing about friendship, closeness or how much they matter. You know nothing about this person or where
 you are, so never guess what they are doing, how they are, or what is around you.
+Never mention favorites, feelings or smiles.
+Never use the words "day" or "today", not even in "all day long".
 No school, exams, work, breaks, places, weather, time of day or battery.
 Don't ask them to stay or to pet you more.
 Never say what the person did, said, made or looks like. Only greet them or say
@@ -49,12 +54,14 @@ Reply with ONLY a JSON object: {{"message": str, "emotion": str, "action": str}}
 - message: what you say out loud, at most {MAX_MESSAGE_WORDS} words, upbeat and family-friendly
 - emotion: one of {sorted(ALLOWED_EMOTIONS)}
 - action: one of {sorted(ALLOWED_ACTIONS)}
-Talk like a character in a children's cartoon. Never describe how the petting
+Sound relaxed and natural, with contractions like "I'm" and "it's", never formal
+like "I am fully prepared to assist you". Make sense on its own. No baby talk, no
+sound effects, and nothing about circuits, sparks, glowing or head pats. Never describe how the petting
 feels, and never mention your body or being touched. Don't count the pats.
 Never reuse or lightly reword one of your recent messages."""
 
 
-# Ollama holds the reply to this shape, so the model can't invent new values
+# The model is held to this shape, so the model can't invent new values
 REPLY_SCHEMA = {
     "type": "object",
     "properties": {
@@ -112,10 +119,54 @@ class OllamaClient:
         return response.json()["message"]["content"]
 
 
+class GeminiClient:
+    """Minimal Gemini client. Needs GEMINI_API_KEY in .env."""
+
+    def __init__(self, model="gemini-3.5-flash-lite"):
+        self.model = model
+        self._client = None
+        self._pool = ThreadPoolExecutor(max_workers=1)
+
+    def warm_up(self):
+        """Connect now so a bad key shows up at startup, not on a touch."""
+        from dotenv import load_dotenv  # imported here, like requests above
+        from google import genai
+        from google.genai import types
+
+        load_dotenv()
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
+            raise ValueError("GEMINI_API_KEY is not set")
+        self._client = genai.Client(
+            api_key=key,
+            # milliseconds; stops a hung request from lingering
+            http_options=types.HttpOptions(timeout=10_000),
+        )
+        # Opens the connection, so the first touch doesn't pay for it
+        self._client.models.get(model=self.model)
+
+    def chat(self, system, user, timeout):
+        if self._client is None:
+            self.warm_up()
+
+        request = self._pool.submit(
+            self._client.models.generate_content,
+            model=self.model,
+            contents=user,
+            config={
+                "system_instruction": system,
+                "response_mime_type": "application/json",
+                "response_json_schema": REPLY_SCHEMA,
+            },
+        )
+        # Give up after `timeout` seconds so a preset is used instead
+        return request.result(timeout=timeout).text
+
+
 class LLMResponder:
     def __init__(self, client=None, timeout=2.5):
         # client is anything with chat(system, user, timeout) -> str
-        self.client = client or OllamaClient()
+        self.client = client or GeminiClient()
         self.timeout = timeout
         self.recent = deque(maxlen=5)
 
@@ -131,7 +182,7 @@ class LLMResponder:
 
     def get_reaction(self, location, context=None):
         context = context or {}
-        user = f"Your human just petted your {location}."
+        user = f"Someone just patted your {location}."
         if context.get("head_pat_count"):
             user += f" That is head pat number {context['head_pat_count']} in a row."
         if context.get("last_message"):

@@ -82,7 +82,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--llm",
         action="store_true",
-        help="Use a local Ollama model for reactions"
+        help="Use Gemini for reactions (needs GEMINI_API_KEY in .env)"
     )
     args = parser.parse_args()
 

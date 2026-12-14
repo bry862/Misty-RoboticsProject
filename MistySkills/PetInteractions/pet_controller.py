@@ -6,7 +6,7 @@ import requests
 class PetController:
     def __init__(self, misty=None, use_llm=False):
         self.misty = misty
-        #use_llm needs a local Ollama server; if it is unreachable,
+        #use_llm needs GEMINI_API_KEY in .env; if Gemini is unreachable,
         #the personality silently falls back to its preset reactions
         responder = LLMResponder() if use_llm else None
         if responder is not None:

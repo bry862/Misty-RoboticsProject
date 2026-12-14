@@ -5,12 +5,14 @@ Run from the project folder with:  python -m unittest
 import json
 import os
 import sys
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(
     os.path.dirname(__file__), "..", "MistySkills", "PetInteractions"))
 
-from llm_responder import LLMResponder  # noqa: E402
+from llm_responder import GeminiClient, LLMResponder  # noqa: E402
 from pet_personality import PetPersonality  # noqa: E402
 
 
@@ -59,6 +61,28 @@ class LLMResponderTests(unittest.TestCase):
         r = LLMResponder(FakeClient(GOOD)).get_reaction(
             "head", {"last_message": GOOD["message"]})
         self.assertIsNone(r)
+
+
+class GeminiClientTests(unittest.TestCase):
+    def make(self, generate):
+        client = GeminiClient()
+        client._client = mock.Mock()
+        client._client.models.generate_content = generate
+        return client
+
+    def test_returns_reply_text(self):
+        generate = mock.Mock(return_value=mock.Mock(text=json.dumps(GOOD)))
+        r = LLMResponder(self.make(generate)).get_reaction("head")
+        self.assertEqual(r, GOOD)
+
+    def test_slow_reply_times_out(self):
+        release = threading.Event()
+        client = self.make(lambda **kwargs: release.wait(5))
+        try:
+            self.assertIsNone(
+                LLMResponder(client, timeout=0.05).get_reaction("head"))
+        finally:
+            release.set()
 
 
 class PersonalityFallbackTests(unittest.TestCase):

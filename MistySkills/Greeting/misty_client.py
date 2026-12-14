@@ -3,6 +3,8 @@
 from mistyPy.Robot import Robot
 from mistyPy.Events import Events
 
+BODY_ANGULAR_VELOCITY = 100   # % of max turn speed, tune on the robot
+BODY_DEG_PER_SEC = 20.0   # measured: ~90 deg in 4.5 s at 100%
 class MistyClient:
     def __init__(self, ip_address: str):
         self.robot = Robot(ip_address)
@@ -67,6 +69,24 @@ class MistyClient:
         self.robot.unregister_event("ObjectDetectionEvent")
 
         # ---------- Driving ----------
+
+
+    def turn_body(self, degrees, angular_velocity=BODY_ANGULAR_VELOCITY,
+                deg_per_sec=BODY_DEG_PER_SEC):
+        """
+        Rotates Misty's body in place by roughly `degrees`
+        (positive = left / counter-clockwise, negative = right).
+        Open loop: duration = angle / calibrated turn rate.
+        Returns the duration in seconds so the caller can ignore events while moving.
+        """
+        try:
+            duration_s = abs(degrees) / deg_per_sec
+            direction = 1 if degrees > 0 else -1
+            self.robot.drive_time(0, direction * angular_velocity, int(duration_s * 1000))
+            return duration_s
+        except Exception as e:
+            print(f"Error turning body: {e}")
+            return 0.0
     
     
     ##### Not uded Yet #####

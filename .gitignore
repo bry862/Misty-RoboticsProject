@@ -9,6 +9,9 @@ venv/
 # Editor settings (each person's VS Code setup is different)
 .vscode/
 
+# API keys and secrets
+.env
+
 # Personal data: saved face data and camera snapshots of real people
 *.pkl
 debug_frame.jpg

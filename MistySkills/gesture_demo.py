@@ -20,6 +20,7 @@ Pet interactions (Misty's touch sensors, see ./PetInteractions):
     Chin pat -> curious/playful reaction ("surprise", "admire", ...)
     Every 3rd head pat -> excited: "walk-happy" dance, then back to neutral
     Misty ignores touches for 3 s after reacting.
+    With --llm, Gemini writes the reactions (needs GEMINI_API_KEY in .env); presets are the fallback.
 
 """
 import argparse
@@ -43,6 +44,7 @@ sys.path.insert(0, str(SKILLS_DIR / "GesturePreception"))
 sys.path.insert(0, str(SKILLS_DIR / "PetInteractions"))
 sys.path.insert(0, str(SKILLS_DIR / "Greeting"))
 from gesture_tracking.perception import GesturePerception
+from llm_responder import LLMResponder
 from navigator import Navigator
 from people_memory import PeopleMemory
 from pet_personality import PetPersonality
@@ -679,13 +681,26 @@ class PetReactions:
     Has a handle_touch(location) method so TouchListener can drive it directly.
     """
 
-    def __init__(self, misty, idle=None):
+    def __init__(self, misty, idle=None, use_llm=False):
         self.misty = misty                # None = only print reactions
         self.idle = idle
-        self.personality = PetPersonality()
+        responder = LLMResponder() if use_llm else None
+        if responder:
+            responder.warm_up()
+        self.personality = PetPersonality(responder=responder)
+        self.busy = threading.Lock()      # held while a reaction is being picked and played
         self.on_reaction = None           # optional function() called when a reaction starts (pauses navigation)
 
     def handle_touch(self, location):
+        # A reply from Gemini takes a while: ignore touches that arrive in the meantime
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            self._react(location)
+        finally:
+            self.busy.release()
+
+    def _react(self, location):
         reaction = self.personality.react_to_touch(location)
         if reaction is None:
             return  # still cooling down from the last reaction
@@ -758,6 +773,7 @@ def main():
     parser.add_argument("--no-faces", action="store_true", help="don't turn Misty's head toward faces")
     parser.add_argument("--navigate", action="store_true",
                         help="Misty looks for people and goes to them by herself (toggle with n)")
+    parser.add_argument("--llm", action="store_true", help="use Gemini for pet reactions")
     args = parser.parse_args()
     if not args.no_robot and not args.ip:
         parser.error("--ip is required unless you use --no-robot")
@@ -780,7 +796,7 @@ def main():
 
     memory = PeopleMemory()  # who Misty has talked with; kept in memory only, gone when the program stops
     idle = IdleBehavior(misty) if misty else None
-    pet = PetReactions(misty, idle)
+    pet = PetReactions(misty, idle, use_llm=args.llm)
     if misty:
         start_touch_sensors(misty, pet)
 
@@ -831,9 +847,11 @@ def main():
                     check(misty.speak(text=random.choice(COME_ARRIVE_LINES)))
                 in_progress.end("COME", time.monotonic())  # she reached you early
             if perception.last_key == "h":
-                pet.handle_touch("head")
+                # In the background, so the video doesn't freeze while Gemini answers
+                threading.Thread(target=pet.handle_touch, args=("head",), daemon=True).start()
             elif perception.last_key == "c":
-                pet.handle_touch("chin")
+                # In the background, so the video doesn't freeze while Gemini answers
+                threading.Thread(target=pet.handle_touch, args=("chin",), daemon=True).start()
             elif perception.last_key == "n" and navigator:
                 navigator.set_enabled(not navigator.enabled)
                 if not navigator.enabled:

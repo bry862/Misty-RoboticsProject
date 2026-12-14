@@ -1,10 +1,16 @@
 from pet_personality import PetPersonality
+from llm_responder import LLMResponder
 import time
 
 class PetController:
-    def __init__(self, misty=None):
+    def __init__(self, misty=None, use_llm=False):
         self.misty = misty
-        self.personality = PetPersonality()
+        #use_llm needs GEMINI_API_KEY in .env; if Gemini is unreachable,
+        #the personality silently falls back to its preset reactions
+        responder = LLMResponder() if use_llm else None
+        if responder is not None:
+            responder.warm_up()
+        self.personality = PetPersonality(responder=responder)
 
     def handle_touch(self, location):
         reaction = self.personality.react_to_touch(location)
@@ -14,6 +20,7 @@ class PetController:
             return
 
         print(f"Touch detected: {location}")
+        print(f"Source: {reaction['source']}")
         print(f"Emotion: {reaction['emotion']}")
         print(f"Misty says: {reaction['message']}")
 
@@ -48,7 +55,9 @@ class PetController:
 
 
 if __name__ == "__main__":
-    controller = PetController()
+    import sys
+
+    controller = PetController(use_llm="--llm" in sys.argv)
 
     controller.handle_touch("head")
     controller.handle_touch("head")

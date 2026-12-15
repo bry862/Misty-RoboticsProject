@@ -10,7 +10,7 @@ Misty uses its camera and built-in sensors to perceive its surroundings: whether
 | Angelina Kovalchuk | @Angelinakoval | Gesture perception (STOP, WAVE, COME, GO_AWAY), combined demo |
 | Anna Muravyeva     | @AnnaMuravyeva | Pet personality and touch interactions |
 | Brayhan Morrovel   | @bry862| Face recognition and head tracking |
-| Calvin Lin         | @lincalvin76 | |
+| Calvin Lin         | @lincalvin76 | Gesture perception (TWIRL), Idle Animations |
 | Elion Prelvukaj    | @Prelvukajelion | |
 
 
@@ -67,6 +67,7 @@ Any state can move to `STOPPED` when the raised-palm gesture or a safety sensor 
 | `MistySkills/GesturePreception` | Finds the hand in each camera frame (MediaPipe) and recognizes STOP, WAVE, COME and GO_AWAY |
 | `MistySkills/Greeting` | Recognizes faces (InsightFace), remembers new people and turns Misty's head toward the closest face |
 | `MistySkills/PetInteractions` | Picks a pet-like reaction when Misty's head or chin is touched |
+| `MistySkills/VoiceAssistant` |	Listens for "Hey Misty", turns speech into text (faster-whisper), answers with Gemini, and recognizes "go away" voice commands
 | `MistySkills/gesture_demo.py` | Runs all three together on one camera stream and sends Misty her reactions |
 | `tests` | Automated tests for gesture recognition |
 

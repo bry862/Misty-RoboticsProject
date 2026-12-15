@@ -5,7 +5,7 @@ import time
 
 from native_listener import listen_native
 from native_speaker import speak_native
-from speech_listener import listen
+from speech_listener import listen, listen_for_reply, GIVE_UP_SECONDS
 from ai_responder import get_response
 from wake_word import wait_for_question, extract_question
 from voice_commands import detect_command
@@ -19,21 +19,15 @@ def speak(text, misty=None, ip=None):
         speak_native(ip, text)
 
 
-# Maximum time to wait for a follow-up response
-CONVERSATION_TIMEOUT = 10
-
-
 # Check if the user wants to end the conversation
 def is_goodbye(text):
     normalized = re.sub(r"[^a-z ]", " ", text.lower())
     normalized = " ".join(normalized.split())
 
-    # A short sentence with a goodbye in it, so "Okay, bye Misty" or "Goodbye. Goodbye." count
     words = normalized.split()
-    return len(words) <= 5 and (
-        any(word in ("bye", "goodbye") for word in words)
-        or "good bye" in normalized
-        or "stop listening" in normalized
+    # "goodbye" anywhere ends it; "bye" and "stop listening" only in a short sentence
+    return "goodbye" in words or "good bye" in normalized or (
+        len(words) <= 5 and ("bye" in words or "stop listening" in normalized)
     )
 
 
@@ -43,7 +37,8 @@ def run_conversation(
     ip=None,
     use_misty_mic=False,
     on_command=None,
-    on_start=None
+    on_start=None,
+    invited=None
 ):
     # A fresh history is created for each conversation
     history = []
@@ -61,7 +56,7 @@ def run_conversation(
     if use_misty_mic:
         question = listen_native(ip, wake_word=True)
     else:
-        question = wait_for_question(on_wake=acknowledge)
+        question = wait_for_question(on_wake=acknowledge, invited=invited)
 
     if question:
         woken()
@@ -107,8 +102,8 @@ def run_conversation(
         if use_misty_mic:
             question = listen_native(ip, wake_word=False)
         else:
-            print("Listening for a follow-up (10 seconds)...")
-            question = listen(timeout=CONVERSATION_TIMEOUT)
+            print(f"Listening for a follow-up ({GIVE_UP_SECONDS} seconds)...")
+            question = listen_for_reply()
 
         if not question:
             print("No follow-up detected.")

@@ -87,11 +87,11 @@ GESTURE_FACE_RECENT_SEC = 15.0  # with someone: GO_AWAY counts if she saw their 
 FACE_SEEN_SEC = 1.5     # COME follows the face if it was seen this recently, else uses the fixed drive and head lift
 
 # --- Following the person during COME ---
-SAFE_DISTANCE_CM = 40   # Misty stops this far from the person's face (by face size: works for people sitting)
-PERSON_ARRIVE_CM = 45   # ...or when the distance sensors see them this close (standing people: the face is
-                        # too high above her to measure that way). Close enough to pet her; the sensors don't
-                        # measure reliably much closer. Keep it above safety_guard's PERSON_STOP_CM (40),
-                        # or the guard pauses her before she counts as arrived and she never greets
+SAFE_DISTANCE_CM = 60   # Misty stops this far from the person's face (by face size: works for people sitting)
+PERSON_ARRIVE_CM = 60   # ...or when the distance sensors see them this close (standing people: the face is
+                        # too high above her to measure that way). Far enough that their face stays in view.
+                        # Keep it above safety_guard's PERSON_STOP_CM (40), or the guard pauses her before
+                        # she counts as arrived and she never greets
 SLOW_DOWN_CM = 50       # she starts slowing down this much before the safe distance
 FOLLOW_MIN_SPEED = 5    # slowest she drives while still approaching
 FOLLOW_MAX_SEC = 20     # she gives up following after this long
@@ -771,11 +771,9 @@ class PetReactions:
         self.busy = threading.Lock()      # held while a reaction is being picked and played
         self.on_reaction = None           # optional function() called when a reaction starts (pauses navigation)
         self.reset_timer = None           # pending return to the default look after a reaction
-        self.talking = threading.Event()  # set during a voice conversation
+        self.on_speak = None              # optional function(text) called just before she says a reaction
 
     def handle_touch(self, location):
-        if self.talking.is_set():
-            return  # don't talk over a conversation
         # A reply from Gemini takes a while: ignore touches that arrive in the meantime
         if not self.busy.acquire(blocking=False):
             return
@@ -801,6 +799,8 @@ class PetReactions:
 
     def play(self, reaction):
         check(self.misty.change_led(*PET_LED_COLORS.get(reaction["emotion"], (255, 255, 255))))
+        if self.on_speak:
+            self.on_speak(reaction["message"])
         check(self.misty.speak(text=reaction["message"]))
         check(self.misty.start_action(name=reaction["action"]))
         # After the reaction, back to her default look (arms, face, LED). A newer pat restarts the wait,
@@ -911,11 +911,30 @@ def main():
         if face_tracking:
             follower = FaceFollower(misty, guard, memory, perception, face_tracking)
     navigator = None
+    invitation = None
+    if args.voice:
+        sys.path.insert(0, str(SKILLS_DIR / "VoiceAssistant"))
+        from invitation import Invitation
+        import speech_listener
+        from native_speaker import speak_native
+        invitation = Invitation()
     if follower:
         def say_hello(person):
             # She reached someone: the full greeting the first time she meets them, after that a shorter one
-            greet(misty, "Hi! I'm Misty! How are you doing today?" if memory.say_once(person)
-                  else "Did you miss me?")
+            text = ("Hi! I'm Misty! How are you doing today?" if memory.say_once(person)
+                    else "Did you miss me?")
+            if not invitation:
+                greet(misty, text)
+                return
+            greet(misty, "")  # the light and the wave
+            try:
+                speak_native(args.ip, text)  # waits until she has finished talking
+            except Exception as error:
+                print(f"  Greeting failed: {error}")
+                return
+            speech_listener.start_over.set()  # don't take her own greeting for an answer
+            invitation.open()
+            print("Your turn: answer her, no need to say 'Hey Misty'")
         navigator = Navigator(follower, guard, memory, say_hello)
         def on_pet():
             navigator.on_pet(PET_HOLD_SEC)        # pause for the reaction, then stay with them
@@ -931,6 +950,7 @@ def main():
     in_progress = MoveInProgress()
     voice_events = queue.Queue()
     voice_stop = threading.Event()
+    conversation = threading.Event()  # set during a voice conversation
 
     if args.voice:
         sys.path.insert(0, str(SKILLS_DIR / "VoiceAssistant"))
@@ -955,6 +975,12 @@ def main():
         else:
             print("Voice input: THIS COMPUTER'S microphone (add --misty-mic to use Misty's)")
 
+        # Don't let her mistake her own pet reaction for someone talking to her
+        def stop_listening_while_saying(text):
+            speech_listener.deaf_until = time.monotonic() + len(text) * SPEAK_SEC_PER_CHAR + 1.0
+
+        pet.on_speak = stop_listening_while_saying
+
         def voice_loop():
             while not voice_stop.is_set():
                 try:
@@ -963,15 +989,20 @@ def main():
                         ip=args.ip,
                         use_misty_mic=False,  # --misty-mic is handled above
                         on_command=voice_events.put,
-                        on_start=pet.talking.set
+                        on_start=conversation.set,
+                        invited=lambda: invitation.accepts(speech_listener.speech_started_at)
                     )
-                    pet.talking.clear()
+                    if conversation.is_set():
+                        invitation.clear()
+                        if navigator:
+                            navigator.finish_engagement()  # conversation over: on to someone else
+                    conversation.clear()
 
                     if voice_stop.wait(GO_AWAY_TIME_MS / 1000):
                         break
 
                 except Exception as error:
-                    pet.talking.clear()
+                    conversation.clear()
                     print(f"Voice assistant error: {error}")
                     voice_stop.wait(1)
 
@@ -998,7 +1029,7 @@ def main():
                     pass
 
             # During a conversation she stays put, so she can be heard and isn't driving off
-            talking = pet.talking.is_set()
+            talking = conversation.is_set()
             if talking:
                 if not was_talking:
                     if follower:
@@ -1013,6 +1044,17 @@ def main():
                 if idle:
                     idle.notify_activity(1.0)
             was_talking = talking
+
+            # She greeted someone and is waiting for their answer
+            if invitation and invitation.pending() and navigator and not talking:
+                if navigator.state != "engage":
+                    invitation.clear()
+                elif invitation.expired(speech_listener.speech_started_at):
+                    print("No answer, moving on")
+                    invitation.clear()
+                    navigator.finish_engagement(0)
+                else:
+                    navigator.interacted()  # stay until they've had their chance
 
             if idle and not (navigator and navigator.enabled) and not (follower and follower.sees_face()):
                 try:

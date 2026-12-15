@@ -1,4 +1,5 @@
 import re
+import threading
 import sounddevice as sd
 import numpy as np
 from scipy.io.wavfile import write
@@ -14,6 +15,7 @@ BLOCK_DURATION = 0.1
 SILENCE_DURATION = 1.5
 VOLUME_THRESHOLD = 0.008
 MAX_RECORD_SECONDS = 20
+GIVE_UP_SECONDS = 25   # in a conversation: leave it if nothing understandable is heard for this long
 PRE_ROLL_SECONDS = 1.0
 
 print("Loading speech recognition model...")
@@ -23,6 +25,12 @@ model = WhisperModel(
     device="cpu",
     compute_type="int8"
 )
+
+
+speech_started_at = None          # when the last speech that was recorded began
+start_over = threading.Event()    # set to throw away what is being recorded (Misty was talking)
+SETTLE_SEC = 0.5                  # then ignore this much, so the end of her sentence isn't recorded
+deaf_until = 0.0                  # record nothing before this (she is saying something else)
 
 
 def open_microphone(block_size):
@@ -36,6 +44,9 @@ def open_microphone(block_size):
 
 
 def record_audio(filename, timeout=None):
+    global speech_started_at
+    start_over.clear()
+    ignore_blocks = 0
     block_size = int(SAMPLE_RATE * BLOCK_DURATION)
 
     audio_blocks = []
@@ -63,6 +74,21 @@ def record_audio(filename, timeout=None):
 
             audio, overflowed = stream.read(block_size)
 
+            if start_over.is_set():
+                start_over.clear()
+                ignore_blocks = int(SETTLE_SEC / BLOCK_DURATION)
+                audio_blocks.clear()
+                pre_roll.clear()
+                speech_started, silence_time = False, 0
+            if time.monotonic() < deaf_until:
+                audio_blocks.clear()
+                pre_roll.clear()
+                speech_started, silence_time = False, 0
+                continue
+            if ignore_blocks:
+                ignore_blocks -= 1
+                continue
+
             # Calculate the volume of the current audio block
             volume = float(
                 np.sqrt(np.mean(audio ** 2))
@@ -74,7 +100,7 @@ def record_audio(filename, timeout=None):
 
                 if volume > VOLUME_THRESHOLD:
                     speech_started = True
-                    start_time = time.monotonic()
+                    start_time = speech_started_at = time.monotonic()
 
                     audio_blocks.extend(pre_roll)
 
@@ -157,6 +183,19 @@ def listen(timeout=None):
             return ""
 
         return transcribe_audio(filename)
+
+
+def listen_for_reply():
+    """Keep listening until something is understood. "" after GIVE_UP_SECONDS of nothing:
+    silence, or noise that doesn't turn into words."""
+    deadline = time.monotonic() + GIVE_UP_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        text = listen(timeout=remaining)
+        if text:
+            return text
 
 
 # Test speech recognition independently of Misty and Gemini

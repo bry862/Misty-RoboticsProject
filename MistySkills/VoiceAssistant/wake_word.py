@@ -1,7 +1,7 @@
 import re
 import subprocess
 
-from speech_listener import listen
+from speech_listener import listen, listen_for_reply
 
 
 def extract_question(text):
@@ -25,7 +25,7 @@ def acknowledge():
     subprocess.run(["say", "Yes?"], check=True)
 
 
-def wait_for_question(on_wake=None):
+def wait_for_question(on_wake=None, invited=None):
     print("\nWaiting for 'Hey Misty'...")
 
     while True:
@@ -39,6 +39,8 @@ def wait_for_question(on_wake=None):
         question = extract_question(text)
 
         if question is None:
+            if invited is not None and invited():
+                return text  # answering her greeting: no wake word needed
             continue
 
         print("Wake word detected!")
@@ -55,10 +57,7 @@ def wait_for_question(on_wake=None):
 
         print("Ask your question...")
 
-        question = listen()
-
-        if question:
-            return question
+        return listen_for_reply() or None  # None: gave up, the conversation is over
 
 # Test wake word detection without making Gemini API calls
 if __name__ == "__main__":

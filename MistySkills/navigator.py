@@ -29,7 +29,7 @@ OBSTACLE_TURN_DEG = 60     # how far to turn away from an obstacle
 SEARCH_TURN_SPEED = 30     # angular velocity while turning (% of max; 20 doesn't move her)
 SEARCH_TURN_MS = 3000      # time allowed for one turn
 LOOK_SEC = 1.0             # after stopping, wait this long before looking around (video catches up)
-ENGAGE_SEC = 10.0          # how long she stays with someone if they don't do anything (restarts on a gesture or pat)
+ENGAGE_SEC = 25.0          # how long she stays with someone if they don't do anything (restarts on a gesture or pat)
 LOOK_STAY_SEC = 3.0        # while they keep looking at her, she stays at least this much longer...
 ENGAGE_MAX_SEC = 60.0      # ...but looking alone keeps her at most this long in total
 LEAVE_TURN_DEG = 120       # turn away this far before searching again
@@ -199,6 +199,12 @@ class Navigator:
         """The person she's with did something (a pat): stay another ENGAGE_SEC after it."""
         if self.state == "engage":
             self.wait_for_gesture = max(self.wait_for_gesture, self.clock() + busy_sec + ENGAGE_SEC)
+
+    def finish_engagement(self, after_sec=2.0):
+        """They've had their turn: move on shortly, even if they're still looking at her."""
+        if self.state == "engage":
+            self.wait_for_gesture = self.clock() + after_sec
+            self.engaged_at = -1e9  # looking at her no longer keeps her here
 
     def on_pet(self, busy_sec):
         """A pet reaction started: no autonomous moves while it plays, and stay with them after it."""
